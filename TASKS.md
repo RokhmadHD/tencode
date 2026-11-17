@@ -73,6 +73,12 @@ File: `index.html`, `tokens.css`, `layout.css`, `components.css`, `engine.js`, `
 - [ ] **4.2 `cargo tauri dev` / `cargo tauri build`** — jalankan di mesin dengan Rust:
       `cargo install tauri-cli` (sekali) → `cargo tauri dev` dari root; bundle:
       `cargo tauri build`
+      **Status (2026-11-17):** di laptop (RAM 5,8 GB) build di-skip karena OOM berulang —
+      dep webkit2gtk/gtk3 OK, dependency tree kelar, yang berat hanya codegen `tencode_lib`.
+      Lanjutkan di PC: `cargo build` di `src-tauri/` dulu (cek error), lalu `cargo tauri dev`.
+      Catatan: `crate-type` disederhanakan ke `["lib"]` (desktop-only) dan `[profile.dev]`
+      `incremental=false` + `debug=0` untuk hemat RAM — kembalikan
+      `["staticlib","cdylib","rlib"]` jika mau build Android/iOS.
 - [x] **4.3 Keyboard final pass** — Ctrl+N/W/O/S/Shift+S/P/K/B/`/,/F + Alt+1…8;
       semua preventDefault agar webview tidak menelan (Ctrl+P print dsb.)
 - [x] **4.4 README.md** — fitur, layout, cara run, catatan (no bundler, sesi, font)
