@@ -1,0 +1,30 @@
+Done. All 8 tasks are implemented, `node --check` passes on both JS files, and fonts are in place.
+
+## Files changed
+
+- `/home/tensanq/.zcode/workspace/draft-22b8ba76-d1e5-47f5-83b9-a9f96548a4e3/index.html` — added `data-act="win-min|win-max|win-close"` to the mac traffic-light dots and Linux icon buttons; refreshed the header comment. Nothing else changed.
+- `/home/tensanq/.zcode/workspace/draft-22b8ba76-d1e5-47f5-83b9-a9f96548a4e3/app.js` —
+  - Tauri guard at top: `TAURI` / `invoke` / `wsRoot` (restored from `localStorage['tencode-root']`), plus `extOf` / `langFor` (rs→rust, json→json, else plain) / `iconFor` helpers; `esc` now also escapes quotes.
+  - Window controls: click handlers call `getCurrentWindow().minimize()/toggleMaximize()/close()` under Tauri, no-ops in browser; `mousedown` on `.win-controls` stops propagation so clicks never start a titlebar drag.
+  - Dynamic tree: `buildFolder`/`buildFile`/`renderTree` reuse the exact static markup/classes; lazy `list_dir` children on first expand with an in-memory `treeCache`; browser keeps the static mock tree untouched.
+  - `openFolder()` from welcome buttons + palette command (browser path = old `setScreen('editor')` behavior); stores root in localStorage, renders tree, switches to editor.
+  - Tabs: `ensureTab` builds `.tab` DOM from the same markup; tab id = absolute path, stored as `buf.path`; `closeTab` keeps ≥1 tab in browser, allows zero in Tauri → welcome screen; `CRUMBS` derived from path relative to `wsRoot` (mock crumbs kept for browser).
+  - `openPath(path, line)`: guarded `read_file` → `Engine.open` → tab → activate → optional `Engine.reveal`; re-open of an already-open file just activates/reveals (no destructive re-read).
+  - Search: Tauri mode debounces input 250 ms and calls `search_project({ root, query, caseSensitive })`, groups hits into `.sr-file`/`.sr-row` with `data-tab`=path + `data-ln`, same "N results in M files" summary, stale-response guard via `searchSeq`; browser mock untouched.
+  - Git pane: `refreshGit()` on `showView('git')` and at boot renders changes into `.git-list` (status letter → `git-dot mod` for M, `git-dot new` for ? — that class already exists) and updates the Changes count; same map enriches tree dots via `refreshTreeDots()`.
+  - Session: `scheduleSessionSave()` (500 ms debounce after open/close/activate) → `save_session`; `restoreSession()` on startup reopens persisted tabs via `read_file`, skipping failures; `bootTauri()` handles stored-root-missing → welcome.
+  - Init: Tauri branch clears mock tree/tabbar/search state and boots; browser branch identical to before.
+- `/home/tensanq/.zcode/workspace/draft-22b8ba76-d1e5-47f5-83b9-a9f96548a4e3/engine.js` — `open(id, name, lang, text, caret)` now registers a buffer directly (`buffers.set`, `buf.path = id`, no `SAMPLES` pollution); `show()` falls back to `SAMPLES` only for unregistered ids; `save()` additionally invokes `write_file(path, contents)` under Tauri and restores dirty state on failure; tab lookup uses a dataset-based `tabEl(id)` instead of attribute-selector interpolation so paths with quotes can't break selectors.
+- `fonts/` (new): all 5 woff2 files downloaded from the specified jsdelivr URLs, verified valid (`wOF2` magic, 21–24 KB each). No CSS change needed — tokens.css already referenced these filenames.
+
+## Deviations / notes for the orchestrator
+
+- Session `activeTab` is sent as `''` (not null) when no tab is active, so a Rust `String` field deserializes safely; `load_session` results without a matching active tab fall back to the first restored tab.
+- Tauri startup clears the search input (mock value "session") and shows "0 results in 0 files" until the user searches.
+- The "Reset Mock State" dev palette command is disabled under Tauri (it would wipe buffers while leaving real tabs); Quick Open (Ctrl P) remains mock-data driven — it wasn't in the contract.
+- Git status paths are normalized both directions (relative ↔ absolute via `toRel`/`toAbs`), so tree dots work whether `git_status` returns relative or absolute paths.
+
+## Left for verification
+
+- No browser run was done (per instructions). Key things to eyeball: browser-mode regression (3 mock tabs, welcome, palette, search, close-tab rule), and under Tauri: window buttons not triggering drag, lazy folder expand, save→disk, session restore.
+- If `search_project`'s returned `path` is relative rather than absolute, search-result opens will fail silently (they're passed straight to `read_file`) — worth confirming against the backend's actual output.

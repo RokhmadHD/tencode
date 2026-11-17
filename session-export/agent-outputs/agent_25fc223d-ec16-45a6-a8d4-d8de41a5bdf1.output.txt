@@ -1,0 +1,33 @@
+All files created, JSON validated, frontend untouched (only `.gitignore` and `src-tauri/` were added).
+
+## Files created
+
+- `/home/tensanq/.zcode/workspace/draft-22b8ba76-d1e5-47f5-83b9-a9f96548a4e3/src-tauri/Cargo.toml` — package `tencode` 0.1.0, edition 2021, `[lib] name = "tencode_lib"` with staticlib/cdylib/rlib; deps: tauri 2, tauri-build 2 (build-dep), serde 1 + derive, serde_json 1, walkdir 2, rfd 0.15
+- `.../src-tauri/build.rs` — `tauri_build::build()`
+- `.../src-tauri/src/main.rs` — `windows_subsystem` attr + `tencode_lib::run()`
+- `.../src-tauri/src/lib.rs` — all commands + structs
+- `.../src-tauri/tauri.conf.json` — exact spec shape (frontendDist `"../"`, frameless main window, `withGlobalTauri`, csp null); validates with `json.tool`
+- `.../src-tauri/capabilities/default.json` — default capability on `main` with the 4 core:window permissions; validates
+- `.../.gitignore` — `target/`, `node_modules/`, `dist/`, `.tencode/` (fonts NOT ignored)
+
+## Command contract (all in `generate_handler!`)
+
+- `list_dir(path: String) -> Result<Vec<DirEntry>, String>` — dotfiles skipped; dirs-first, case-insensitive alphabetical sort; `git: None`
+- `read_file(path: String) -> Result<String, String>` — `read_to_string`, lossy fallback via `String::from_utf8_lossy(&fs::read(path)?)`
+- `write_file(path: String, contents: String) -> Result<(), String>` — creates parent dirs (guarded against empty parent)
+- `open_folder() -> Result<Option<String>, String>` — rfd folder picker
+- `search_project(root: String, query: String, caseSensitive: bool) -> Result<Vec<SearchMatch>, String>` — prunes `.git/target/node_modules/dist/.tencode` at the walk level via `filter_entry` (subtrees never entered), skips files ≥ 1 MiB, lossy read, 1-based line numbers, cap 500 with early `break`
+- `git_status(root: String) -> Result<Vec<GitChange>, String>` — shells to `git -C <root> status --porcelain=v1 --untracked-files=all`; strips surrounding quotes; renames take path after ` -> `; XY mapped M>A>D>R>?; missing git/non-repo → `Ok(vec![])`
+- `load_session(root: String) -> Result<Option<SessionData>, String>` — `<root>/.tencode/session.json`; missing/corrupt → `Ok(None)`
+- `save_session(root: String, session: SessionData) -> Result<(), String>` — creates `.tencode/` on save, pretty JSON
+
+All structs (`DirEntry`, `SearchMatch`, `GitChange`, `SessionData`) derive `Serialize + Deserialize` with `#[serde(rename_all = "camelCase")]` (so JS sees `activeTab`, `caseSensitive` etc. — Tauri 2 camelCases command args by default too). All commands are plain sync fns.
+
+## Deviations / notes
+
+1. **Result wrapping on `open_folder` / `load_session`**: the per-item signatures said `-> Option<String>` / `-> Option<SessionData>` while the global rule said every command returns `Result<T, String>`. I resolved as `Result<Option<T>, String>` (`Ok(None)` for user-cancelled picker and for missing/corrupt session), satisfying both readings.
+2. **No bundle icons** in `tauri.conf.json` — flagged as a later task; `generate_context!` still compiles without them (icons only required at bundle time).
+3. **Symlinks in `list_dir`** are followed (`fs::metadata`) so a symlinked directory browses as a directory — small robustness addition beyond the letter of the spec; broken symlinks show as files.
+4. `search_project` uses `filter_entry` (walk-level pruning) rather than per-entry `continue`, since plain `continue` would not prevent descent — this is what keeps the walk bounded on large repos.
+
+No cargo/rustc in this environment, so no compile was attempted per instructions; JSON files were validated with `python3 -m json.tool` and the Rust was written to compile-clean standards (all imports used, snake_case, no let-else/`is_ok_and` features newer than Tauri 2's own MSRV).

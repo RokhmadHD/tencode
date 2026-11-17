@@ -1,0 +1,24 @@
+Fase 3 complete. All six features implemented in `app.js`, `engine.js`, `index.html`, `components.css` only. `node --check` passes on both JS files; the new tokenizers were additionally sanity-tested standalone (extracted from engine.js, all pass, including full-text coverage so no character is ever dropped from a line).
+
+**Per-feature**
+
+1. **Dirty close** — `closeTab()` (single choke point for `.tab-close` click, palette Close Tab, Ctrl+W) asks `window.confirm(`Discard changes to ${name}?`)` when the tab has the `.modified` class (mirrors `buf.dirty` via `afterEdit`/save); declined → close aborted. Works in browser mock (lib.rs ships dirty).
+2. **Ctrl+N/W/O** — window keydown after palette handling, all `preventDefault()`: Ctrl+N → `newUntitled()` (both modes); Ctrl+W → `closeTab(active)` (dirty-confirm path); Ctrl+O → `openFolder()` only under Tauri, browser keeps swallow-only. Any mod-w/mod-n also swallowed (e.g. Ctrl+Shift+W).
+3. **Untitled save flow** — `Engine.setPath(id, path)` re-keys the buffer (id+path, preserves lines/sel/undo/dirty); `Engine.open` sets `buf.path = null` for `untitled:` ids. `Engine.save` is wrapped in app.js: active untitled + Tauri → `invoke('save_file_dialog', { defaultName })` → cancel keeps buffer; then `rekeyTab()` updates tab dataset/name/icon/crumbs + session save, then normal save. Browser: stays in-memory.
+4. **Save All** — engine: `saveBuf(buf)` shared routine (Tauri write_file only when a real path exists; untitled stays dirty) + `saveAll()` looping dirty buffers. Palette "Save All" repointed `noop` → `saveAll`; Ctrl+Shift+S wired before Ctrl+S (preventDefault, both modes).
+5. **Big-file guard** — `SOFT_LINES 2000` / `HARD_LINES 10000` evaluated in `makeBuffer` (covers `open()` and `show()` fallback): >SOFT sets `buf.laggy` (skip `.indN` classes in renderAll, early-return in `paintBrk`); >HARD adds `buf.readOnly` (keydown drops typing/Backspace/Delete/Enter/Tab/undo/redo/cut/paste; motion/selection/copy pass). `show()` dispatches `engine:notice {text, kind}`; app.js shows the `#ed-notice` bar (exact spec'd sticky/28px styles; × hides + `Engine.dismissNotice()`); hidden on tab switch / openFolder reset. Caret blink untouched as specified.
+6. **Language registry** — `TOKENIZERS` map: rust/json unchanged, new `plain` (single span/line), `toml` (stateless: `[section]`→tk-type, `key =`→tk-kw+`=`→tk-p, `#`→tk-com, strings→tk-str, dates/hex/times/numbers→tk-num incl. dotted `0.1.0`, bare true/false→tk-kw, else plain) and `markdown` (inFence flag across lines; headings→tk-kw, fences+bodies→tk-str, `^>`→tk-com, list markers→tk-p, `` `code` ``→tk-str, `[text](url)` url→tk-life). `langFor()` maps .toml/.md/.markdown; statusbar labels extended.
+
+**New engine.js public API**: `Engine.setPath(id, path) -> bool`, `Engine.saveAll()`, `Engine.dismissNotice()`, plus existing `show/focus/save/reveal/reset/relayout/open/onSel/activeId`.
+
+**Deviations / notes for orchestrator**
+- Notice fires when a large buffer is *shown*, not at open() time (flags still computed at creation) — avoids a banner for a background buffer; event detail is exactly `{text, kind}`.
+- Dirty check uses the `.modified` tab class instead of adding an `isDirty` API.
+- After Save As, buffer `lang` stays `plain` (setPath contract covers id/path only) — statusbar may say e.g. "Rust" for a saved-as .rs untitled buffer while highlighting stays plain until reload. Cosmetic gap to consider in a later fase.
+- Palette "New File" also repointed `noop` → `newFile` (same action as Ctrl+N) for consistency — beyond the asked Save All repoint.
+- `saveAll` under Tauri leaves untitled buffers dirty rather than opening dialogs per buffer; saving onto an already-open path aborts.
+- `.ed-notice` adds `left: 0` alongside the spec'd sticky properties so it stays pinned during horizontal scroll.
+
+**Left for verification**: browser regression (3-tab mock untouched, dirty confirm, Ctrl keys, notice bar via a >2000-line file) and the Tauri `save_file_dialog(defaultName) -> string|null` contract once the parallel lib.rs work lands.
+
+Files: `/home/tensanq/.zcode/workspace/draft-22b8ba76-d1e5-47f5-83b9-a9f96548a4e3/{app.js,engine.js,index.html,components.css}`

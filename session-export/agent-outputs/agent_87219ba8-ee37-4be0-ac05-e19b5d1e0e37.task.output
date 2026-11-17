@@ -1,0 +1,33 @@
+All tasks complete and validated. Final report:
+
+## Fase 4 report
+
+**Files edited/created**
+- Edited `/home/tensanq/.zcode/workspace/draft-22b8ba76-d1e5-47f5-83b9-a9f96548a4e3/src-tauri/src/lib.rs` — added `save_file_dialog` (function + `generate_handler!` entry, placed after `open_folder`, reusing `ensure_parent_dir` with its empty-parent guard exactly like `write_file`; uses let-else and `.map_err(|e| e.to_string())` per existing style).
+- Edited `/home/tensanq/.zcode/workspace/draft-22b8ba76-d1e5-47f5-83b9-a9f96548a4e3/src-tauri/tauri.conf.json` — added the `bundle` section verbatim as specified; all pre-existing keys untouched; validated clean with `python3 -m json.tool`.
+- Created `/home/tensanq/.zcode/workspace/draft-22b8ba76-d1e5-47f5-83b9-a9f96548a4e3/README.md` (48 lines, English, all requested sections).
+- Created 6 icon files under `src-tauri/assets/icons/` (generated with PIL 11.1.0: drawn at 4096, LANCZOS-downscaled).
+
+**Registered signature (exact)**
+```rust
+#[tauri::command]
+pub fn save_file_dialog(default_name: String, contents: String) -> Result<Option<String>, String>
+```
+registered in `generate_handler![...]` as `save_file_dialog`. Cancel → `Ok(None)`; saved → `Ok(Some(path))`; parent dirs auto-created.
+
+**Icons (`file` output)**
+```
+src-tauri/assets/icons/128x128@2x.png: PNG image data, 256 x 256, 8-bit/color RGBA (5526 B)
+src-tauri/assets/icons/128x128.png:    PNG image data, 128 x 128, 8-bit/color RGBA (3005 B)
+src-tauri/assets/icons/32x32.png:      PNG image data, 32 x 32, 8-bit/color RGBA (939 B, allowed <1 KB)
+src-tauri/assets/icons/icon.icns:      Mac OS X icon, 71447 bytes, TOC + ic07/ic08/ic09/ic10/ic11/ic12/ic13/ic14 (PIL writer succeeded, no manual fallback needed)
+src-tauri/assets/icons/icon.ico:       MS Windows icon resource - 5 icons: 16/32/48/128/256 (11492 B)
+src-tauri/assets/icons/icon.png:       PNG image data, 1024 x 1024, 8-bit/color RGBA (33937 B)
+```
+Design verified visually: dark #141414 rounded square (22% radius), 1px #ffffff14 inner border, amber #e8b86d T (cap 52% / stem 18%), three teal #85b8a6 code dashes.
+
+**Deviations (2, both deliberate)**
+1. Icons live at `src-tauri/assets/icons/`, not root `assets/` — Tauri 2 resolves `bundle.icon` paths relative to `tauri.conf.json` (i.e. `src-tauri/`), so the exact array given in the task only works with this placement. No other ownership boundaries crossed.
+2. Teal dash thickness rendered at 20px on the 1024 master (= 2.5px at 128px size), matching "2-3 px scaled" at typical small-icon rendering; at 1024 they read as minimal hairline code lines.
+
+`.gitignore` intentionally untouched (icons are checked-in artifacts, not regenerated). No frontend file or TASKS.md was read-modified; no cargo build attempted (rustc not installed).
