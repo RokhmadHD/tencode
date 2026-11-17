@@ -1,0 +1,25 @@
+[package]
+name = "tencode"
+version = "0.1.0"
+edition = "2021"
+
+# Mesin 5.8 GB RAM: batasi pemakaian memori saat build (anti-OOM)
+[profile.dev]
+incremental = false
+debug = 0
+
+# Desktop-only: staticlib/cdylib (mobile) bikin codegen raksasa & lambat di mesin RAM kecil.
+# Untuk build Android/iOS nanti, kembalikan ke ["staticlib", "cdylib", "rlib"].
+[lib]
+name = "tencode_lib"
+crate-type = ["lib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+walkdir = "2"
+rfd = "0.15"

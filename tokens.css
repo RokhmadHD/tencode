@@ -1,0 +1,190 @@
+/* ==========================================================================
+   tokens.css — design tokens only. Three themes via [data-theme] on <html>.
+   Nothing else in this file; layout lives in layout.css, widgets in components.css.
+   ========================================================================== */
+
+/* Fonts are bundled locally in Tauri (zero network requests at runtime).
+   Expected files — uncomment the @font-face rules once they are placed:
+     fonts/Inter-Regular.woff2           (400)
+     fonts/Inter-Medium.woff2            (500)
+     fonts/Inter-SemiBold.woff2          (600)
+     fonts/JetBrainsMono-Regular.woff2   (400)
+     fonts/JetBrainsMono-Italic.woff2    (400 italic)
+   Until then the system fallbacks below are used. */
+
+@font-face { font-family: "Inter"; src: url("fonts/Inter-Regular.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "Inter"; src: url("fonts/Inter-Medium.woff2") format("woff2"); font-weight: 500; font-display: swap; }
+@font-face { font-family: "Inter"; src: url("fonts/Inter-SemiBold.woff2") format("woff2"); font-weight: 600; font-display: swap; }
+@font-face { font-family: "JetBrains Mono"; src: url("fonts/JetBrainsMono-Regular.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "JetBrains Mono"; src: url("fonts/JetBrainsMono-Italic.woff2") format("woff2"); font-weight: 400; font-style: italic; font-display: swap; }
+
+:root {
+  color-scheme: dark;
+
+  /* surfaces — near-identical tones so chrome recedes */
+  --bg-app: #141414;
+  --bg-editor: #181818;
+  --bg-sidebar: #131313;
+  --bg-elevated: #1f1f1f;
+  --bg-hover: #ffffff08;
+  --bg-active: #ffffff0f;
+  --bg-current-line: #ffffff06;
+
+  /* hairlines */
+  --border: #ffffff0d;
+  --border-strong: #ffffff1a;
+
+  /* text */
+  --text: #d8d8d4;
+  --text-muted: #7c7c78;
+  --text-faint: #4a4a47;
+
+  /* accent — soft amber, used sparingly */
+  --accent: #e8b86d;
+  --accent-soft: #e8b86d26;
+  --accent-dim: #e8b86d55;
+  --selection: #e8b86d40;
+  --scrim: #0000004d;
+
+  /* syntax — 6 desaturated hues, AA on --bg-editor */
+  --syn-kw: #d9a765;      /* keywords, attributes — accent-ish  */
+  --syn-str: #97bd8b;     /* strings — soft green               */
+  --syn-num: #cd8a6b;     /* numbers, constants — soft orange   */
+  --syn-com: #7f7f79;     /* comments — muted, italic           */
+  --syn-type: #85b8a6;    /* types — soft teal                  */
+  --syn-fn: #93aed3;      /* functions, macros — soft blue      */
+  --syn-punct: #8a8a84;   /* punctuation — muted                */
+
+  /* semantics */
+  --git-mod: #d9a765;
+  --git-new: #97bd8b;
+  --error: #d98a80;
+  --warning: #d9b06b;
+  --ok: #8fbf8f;
+
+  /* scrollbars */
+  --scrollbar: #ffffff14;
+  --scrollbar-hover: #ffffff2b;
+
+  /* type */
+  --font-ui: "Inter", -apple-system, "Segoe UI", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+  --fs-code: 13.5px;
+  --fs-ui: 13px;
+  --fs-small: 11.5px;
+  --fs-tiny: 10.5px;
+
+  /* metrics */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 24px;
+  --r-ctl: 6px;
+  --r-panel: 12px;
+  --h-titlebar: 36px;
+  --h-tabs: 34px;
+  --h-breadcrumb: 24px;
+  --h-rail: 44px;
+  --h-statusbar: 22px;
+  --w-sidebar: 240px;
+  --h-panel: 220px;
+
+  /* motion + the single shadow level (floating elements only) */
+  --ease: cubic-bezier(0.25, 0.6, 0.3, 1);
+  --t-fast: 140ms;
+  --shadow-panel: 0 8px 24px #00000040, 0 1px 4px #00000033;
+
+  /* editor internals */
+  --indent-guide: #ffffff0c;
+}
+
+/* ---------- Lumen Light — paper-like ---------- */
+[data-theme="light"] {
+  color-scheme: light;
+
+  --bg-app: #eeece6;
+  --bg-editor: #fbfaf7;
+  --bg-sidebar: #f4f2ed;
+  --bg-elevated: #ffffff;
+  --bg-hover: #0000000a;
+  --bg-active: #00000012;
+  --bg-current-line: #b5651d0d;
+
+  --border: #00000014;
+  --border-strong: #00000028;
+
+  --text: #2b2b28;
+  --text-muted: #6e6c64;
+  --text-faint: #a3a198;
+
+  --accent: #b5651d;
+  --accent-soft: #b5651d1f;
+  --accent-dim: #b5651d52;
+  --selection: #b5651d33;
+  --scrim: #00000021;
+
+  --syn-kw: #8f4f14;
+  --syn-str: #3e6b3a;
+  --syn-num: #a03a2a;
+  --syn-com: #736f66;
+  --syn-type: #20655a;
+  --syn-fn: #2f5d94;
+  --syn-punct: #6d6a63;
+
+  --git-mod: #9a6a14;
+  --git-new: #4a7c46;
+  --error: #b03d2e;
+  --warning: #9a6a14;
+  --ok: #3e7a3e;
+
+  --scrollbar: #0000001a;
+  --scrollbar-hover: #00000030;
+  --shadow-panel: 0 8px 24px #00000021, 0 1px 4px #00000014;
+  --indent-guide: #00000012;
+}
+
+/* ---------- Lumen Midnight — cool blue-gray ---------- */
+[data-theme="midnight"] {
+  color-scheme: dark;
+
+  --bg-app: #0b0f14;
+  --bg-editor: #0f1419;
+  --bg-sidebar: #0c1016;
+  --bg-elevated: #151b23;
+  --bg-hover: #ffffff0a;
+  --bg-active: #ffffff14;
+  --bg-current-line: #ffffff07;
+
+  --border: #ffffff0f;
+  --border-strong: #ffffff1f;
+
+  --text: #cdd6e0;
+  --text-muted: #7d8798;
+  --text-faint: #4d5566;
+
+  --accent: #7aa2f7;
+  --accent-soft: #7aa2f726;
+  --accent-dim: #7aa2f755;
+  --selection: #7aa2f740;
+  --scrim: #0000005c;
+
+  --syn-kw: #82a7f5;
+  --syn-str: #9dc97a;
+  --syn-num: #e0a06a;
+  --syn-com: #7d85a3;
+  --syn-type: #6fd0c0;
+  --syn-fn: #82c4e8;
+  --syn-punct: #8593a8;
+
+  --git-mod: #d9b16b;
+  --git-new: #8fc98f;
+  --error: #e08a80;
+  --warning: #d9b06b;
+  --ok: #7fbf9a;
+
+  --scrollbar: #ffffff14;
+  --scrollbar-hover: #ffffff2b;
+  --shadow-panel: 0 8px 24px #00000059, 0 1px 4px #00000040;
+  --indent-guide: #ffffff0d;
+}

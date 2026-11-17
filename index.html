@@ -1,0 +1,520 @@
+<!doctype html>
+<!-- TenCode — interactive UI mockup with a real vanilla editor engine. Tauri notes:
+     · decorations:false; .titlebar is the drag region (data-tauri-drag-region).
+     · engine.js owns #editor-surface (buffers/tokens/caret/undo); Engine.open()
+       is the hook that will receive invoke('read_file') contents.
+     · Backend data: app.js mock providers in the browser, guarded invoke()
+       calls under Tauri — see the tauri sections in app.js. -->
+<html lang="en" data-theme="dark" data-platform="linux">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TenCode</title>
+  <link rel="stylesheet" href="tokens.css" />
+  <link rel="stylesheet" href="layout.css" />
+  <link rel="stylesheet" href="components.css" />
+</head>
+<body>
+
+  <!-- ============ icon set (Lucide-style, 1.5px stroke, round caps) ============ -->
+  <svg hidden xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-files" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M9 13h6"/><path d="M9 17h3"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20.5 20.5-4-4"/></symbol>
+    <symbol id="i-git-branch" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></symbol>
+    <symbol id="i-blocks" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></symbol>
+    <symbol id="i-gear" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="M5 12h14"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m6 8 4 4-4 4"/><path d="M13 16h5"/></symbol>
+    <symbol id="i-sync" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 4v4h-4"/></symbol>
+    <symbol id="i-error" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><path d="m9.5 9.5 5 5"/><path d="m14.5 9.5-5 5"/></symbol>
+    <symbol id="i-warning" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 4.1 2.9 17a1.9 1.9 0 0 0 1.6 2.9h14.9a1.9 1.9 0 0 0 1.6-2.9L13.7 4.1a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></symbol>
+    <symbol id="i-command" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M15 6v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></symbol>
+    <symbol id="i-json" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H7a2 2 0 0 0-2 2v4a2 2 0 0 1-2 2 2 2 0 0 1 2 2v4a2 2 0 0 0 2 2h1"/><path d="M16 3h1a2 2 0 0 1 2 2v4a2 2 0 0 0 2 2 2 2 0 0 0-2 2v4a2 2 0 0 1-2 2h-1"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></symbol>
+    <symbol id="i-min" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/></symbol>
+    <symbol id="i-max" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="5.5" y="5.5" width="13" height="13" rx="2"/></symbol>
+    <symbol id="i-zap" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4.5 13.5H11L9.5 22 18 10.5h-6.5L13 2Z"/></symbol>
+    <symbol id="i-history" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><path d="M12 8v4l2.5 2.5"/></symbol>
+    <symbol id="i-panel" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 14h18"/></symbol>
+  </svg>
+
+  <div class="app" id="app">
+
+    <!-- ============ titlebar (36px, frameless drag region) ============ -->
+    <header class="titlebar" data-tauri-drag-region>
+      <div class="win-controls">
+        <span class="mac-controls" aria-hidden="true">
+          <span class="dot dot-close" data-act="win-close" title="Close"></span>
+          <span class="dot dot-min" data-act="win-min" title="Minimize"></span>
+          <span class="dot dot-max" data-act="win-max" title="Zoom"></span>
+        </span>
+        <span class="linux-controls">
+          <button class="wc" data-act="win-min" aria-label="Minimize" title="Minimize"><svg class="icon"><use href="#i-min"/></svg></button>
+          <button class="wc" data-act="win-max" aria-label="Maximize" title="Maximize"><svg class="icon"><use href="#i-max"/></svg></button>
+          <button class="wc wc-close" data-act="win-close" aria-label="Close" title="Close"><svg class="icon"><use href="#i-x"/></svg></button>
+        </span>
+      </div>
+      <div class="tb-center" data-tauri-drag-region>
+        <span class="tb-name">ten-code</span>
+        <span class="tb-sep">·</span>
+        <span class="tb-branch"><svg class="icon"><use href="#i-git-branch"/></svg>main</span>
+      </div>
+      <div class="tb-right">
+        <button class="tb-hint" id="tb-palette" aria-label="Open command palette" title="Command palette">
+          <svg class="icon"><use href="#i-command"/></svg>
+          <kbd class="kbd" data-kb="palette">Ctrl K</kbd>
+        </button>
+      </div>
+    </header>
+
+    <!-- ============ activity rail (44px) ============ -->
+    <nav class="rail" aria-label="Activity">
+      <button class="rail-btn" data-view="explorer" data-tip="Explorer" aria-label="Explorer"><svg class="icon"><use href="#i-files"/></svg></button>
+      <button class="rail-btn" data-view="search" data-tip="Search" aria-label="Search"><svg class="icon"><use href="#i-search"/></svg></button>
+      <button class="rail-btn" data-view="git" data-tip="Source Control" aria-label="Source Control"><svg class="icon"><use href="#i-git-branch"/></svg></button>
+      <button class="rail-btn" data-view="ext" data-tip="Extensions" aria-label="Extensions"><svg class="icon"><use href="#i-blocks"/></svg></button>
+      <span class="rail-spacer"></span>
+      <button class="rail-btn" data-view="settings" data-tip="Settings" aria-label="Settings"><svg class="icon"><use href="#i-gear"/></svg></button>
+    </nav>
+
+    <div class="main">
+
+      <!-- ============ sidebar (240px, resizable) ============ -->
+      <aside class="sidebar" data-view="explorer">
+
+        <!-- Explorer -->
+        <div class="side-view" data-sv="explorer">
+          <div class="side-head">Explorer</div>
+          <div class="tree" role="tree">
+            <div class="branch open">
+              <div class="node folder" role="treeitem" aria-expanded="true">
+                <span class="tw"><svg class="icon chev"><use href="#i-chevron"/></svg></span>
+                <svg class="icon ficon"><use href="#i-folder"/></svg>
+                <span class="nname">ten-code</span>
+              </div>
+              <div class="branch-inner">
+
+                <div class="branch open">
+                  <div class="node folder" role="treeitem" aria-expanded="true">
+                    <span class="tw"><svg class="icon chev"><use href="#i-chevron"/></svg></span>
+                    <svg class="icon ficon"><use href="#i-folder"/></svg>
+                    <span class="nname">src</span>
+                  </div>
+                  <div class="branch-inner">
+                    <div class="node file active" data-name="main.rs" role="treeitem" aria-selected="true">
+                      <span class="tw"></span><svg class="icon ficon"><use href="#i-file"/></svg>
+                      <span class="nname">main.rs</span>
+                    </div>
+                    <div class="node file" data-name="lib.rs" role="treeitem">
+                      <span class="tw"></span><svg class="icon ficon"><use href="#i-file"/></svg>
+                      <span class="nname">lib.rs</span>
+                      <span class="git-dot mod" title="Modified"></span>
+                    </div>
+                    <div class="node file" data-name="app.rs" role="treeitem">
+                      <span class="tw"></span><svg class="icon ficon"><use href="#i-file"/></svg>
+                      <span class="nname">app.rs</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="branch open">
+                  <div class="node folder" role="treeitem" aria-expanded="true">
+                    <span class="tw"><svg class="icon chev"><use href="#i-chevron"/></svg></span>
+                    <svg class="icon ficon"><use href="#i-folder"/></svg>
+                    <span class="nname">src-tauri</span>
+                  </div>
+                  <div class="branch-inner">
+                    <div class="branch open">
+                      <div class="node folder" role="treeitem" aria-expanded="true">
+                        <span class="tw"><svg class="icon chev"><use href="#i-chevron"/></svg></span>
+                        <svg class="icon ficon"><use href="#i-folder"/></svg>
+                        <span class="nname">src</span>
+                      </div>
+                      <div class="branch-inner">
+                        <div class="node file" data-name="lib.rs" role="treeitem">
+                          <span class="tw"></span><svg class="icon ficon"><use href="#i-file"/></svg>
+                          <span class="nname">lib.rs</span>
+                        </div>
+                        <div class="node file" data-name="main.rs" role="treeitem">
+                          <span class="tw"></span><svg class="icon ficon"><use href="#i-file"/></svg>
+                          <span class="nname">main.rs</span>
+                        </div>
+                      </div>
+                    </div>
+                    <div class="branch">
+                      <div class="node folder" role="treeitem" aria-expanded="false">
+                        <span class="tw"><svg class="icon chev"><use href="#i-chevron"/></svg></span>
+                        <svg class="icon ficon"><use href="#i-folder"/></svg>
+                        <span class="nname">capabilities</span>
+                      </div>
+                      <div class="branch-inner">
+                        <div class="node file" data-name="default.json" role="treeitem">
+                          <span class="tw"></span><svg class="icon ficon"><use href="#i-json"/></svg>
+                          <span class="nname">default.json</span>
+                        </div>
+                      </div>
+                    </div>
+                    <div class="node file" data-name="build.rs" role="treeitem">
+                      <span class="tw"></span><svg class="icon ficon"><use href="#i-file"/></svg>
+                      <span class="nname">build.rs</span>
+                    </div>
+                    <div class="node file" data-name="Cargo.toml" role="treeitem">
+                      <span class="tw"></span><svg class="icon ficon"><use href="#i-file"/></svg>
+                      <span class="nname">Cargo.toml</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="branch">
+                  <div class="node folder" role="treeitem" aria-expanded="false">
+                    <span class="tw"><svg class="icon chev"><use href="#i-chevron"/></svg></span>
+                    <svg class="icon ficon"><use href="#i-folder"/></svg>
+                    <span class="nname">assets</span>
+                  </div>
+                  <div class="branch-inner">
+                    <div class="node file" data-name="icon.png" role="treeitem">
+                      <span class="tw"></span><svg class="icon ficon"><use href="#i-file"/></svg>
+                      <span class="nname">icon.png</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="node file" data-name=".gitignore" role="treeitem">
+                  <span class="tw"></span><svg class="icon ficon"><use href="#i-file"/></svg>
+                  <span class="nname">.gitignore</span>
+                </div>
+                <div class="node file" data-name="Cargo.toml" role="treeitem">
+                  <span class="tw"></span><svg class="icon ficon"><use href="#i-file"/></svg>
+                  <span class="nname">Cargo.toml</span>
+                </div>
+                <div class="node file" data-name="index.html" role="treeitem">
+                  <span class="tw"></span><svg class="icon ficon"><use href="#i-file"/></svg>
+                  <span class="nname">index.html</span>
+                </div>
+                <div class="node file" data-name="package.json" role="treeitem">
+                  <span class="tw"></span><svg class="icon ficon"><use href="#i-json"/></svg>
+                  <span class="nname">package.json</span>
+                </div>
+                <div class="node file" data-name="README.md" role="treeitem">
+                  <span class="tw"></span><svg class="icon ficon"><use href="#i-file"/></svg>
+                  <span class="nname">README.md</span>
+                </div>
+                <div class="node file" data-name="styles.css" role="treeitem">
+                  <span class="tw"></span><svg class="icon ficon"><use href="#i-file"/></svg>
+                  <span class="nname">styles.css</span>
+                </div>
+                <div class="node file" data-name="app.js" role="treeitem">
+                  <span class="tw"></span><svg class="icon ficon"><use href="#i-file"/></svg>
+                  <span class="nname">app.js</span>
+                </div>
+                <div class="node file" data-name="tauri.conf.json" role="treeitem">
+                  <span class="tw"></span><svg class="icon ficon"><use href="#i-json"/></svg>
+                  <span class="nname">tauri.conf.json</span>
+                </div>
+
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Search in project -->
+        <div class="side-view" data-sv="search">
+          <div class="side-head">Search</div>
+          <div class="search-box">
+            <div class="search-field">
+              <svg class="icon"><use href="#i-search"/></svg>
+              <input id="search-input" type="text" placeholder="Search" spellcheck="false" autocomplete="off" aria-label="Search in project" value="session" />
+            </div>
+            <div class="search-opts">
+              <button class="opt" id="opt-case" title="Match case" aria-label="Match case">Aa</button>
+              <button class="opt" title="Match whole word" aria-label="Match whole word">ab</button>
+              <button class="opt" title="Use regular expression" aria-label="Use regular expression">.*</button>
+            </div>
+          </div>
+          <div class="replace-row">
+            <button class="repl-toggle" id="search-replace-toggle" aria-label="Toggle replace">
+              <svg class="icon chev"><use href="#i-chevron"/></svg>
+            </button>
+            <div class="repl-fields">
+              <div class="search-field"><input type="text" placeholder="Replace" spellcheck="false" aria-label="Replace" /></div>
+              <div class="search-field"><input type="text" placeholder="With" spellcheck="false" aria-label="Replace with" /></div>
+            </div>
+            <button class="btn btn-ghost repl-all">All</button>
+          </div>
+          <div class="sr-summary" id="sr-summary">8 results in 2 files</div>
+          <div class="sr-groups" id="search-results"></div>
+        </div>
+
+        <!-- Source control -->
+        <div class="side-view" data-sv="git">
+          <div class="side-head">Source Control</div>
+          <div class="git-box">
+            <div class="search-field"><input type="text" placeholder="Message (Ctrl+Enter to commit)" spellcheck="false" aria-label="Commit message" /></div>
+            <button class="btn btn-accent btn-commit"><svg class="icon"><use href="#i-check"/></svg>Commit</button>
+          </div>
+          <div class="git-sec"><span>Changes</span><span class="sr-count">2</span></div>
+          <div class="git-list">
+            <div class="node file">
+              <span class="tw"></span><svg class="icon ficon"><use href="#i-file"/></svg>
+              <span class="nname">lib.rs</span>
+              <span class="git-dot mod" title="Modified"></span>
+            </div>
+            <div class="node file">
+              <span class="tw"></span><svg class="icon ficon"><use href="#i-file"/></svg>
+              <span class="nname">tauri.conf.json</span>
+              <span class="git-dot new" title="Untracked"></span>
+            </div>
+          </div>
+          <div class="git-sec"><span>Staged</span><span class="sr-count">0</span></div>
+        </div>
+
+        <!-- Extensions -->
+        <div class="side-view" data-sv="ext">
+          <div class="side-head">Extensions</div>
+          <div class="ext-list">
+            <div class="ext-row">
+              <span class="ext-ic"><svg class="icon"><use href="#i-zap"/></svg></span>
+              <span class="ext-col"><span class="ext-name">rust-analyzer</span><span class="ext-meta">Bundled · enabled</span></span>
+            </div>
+            <div class="ext-row">
+              <span class="ext-ic"><svg class="icon"><use href="#i-gear"/></svg></span>
+              <span class="ext-col"><span class="ext-name">lumen-themes</span><span class="ext-meta">0.3.1 · installed</span></span>
+            </div>
+            <div class="ext-row">
+              <span class="ext-ic"><svg class="icon"><use href="#i-blocks"/></svg></span>
+              <span class="ext-col"><span class="ext-name">git-blame</span><span class="ext-meta">0.1.6 · 12.4k</span></span>
+              <span class="ext-tag">Install</span>
+            </div>
+            <div class="ext-row">
+              <span class="ext-ic"><svg class="icon"><use href="#i-terminal"/></svg></span>
+              <span class="ext-col"><span class="ext-name">fish-integration</span><span class="ext-meta">0.2.0 · 3.1k</span></span>
+              <span class="ext-tag">Install</span>
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      <div class="resizer resizer-v" data-resize="sidebar" aria-hidden="true"></div>
+
+      <!-- ============ workspace ============ -->
+      <div class="workspace">
+
+        <div class="tabbar" role="tablist" aria-label="Open editors">
+          <div class="tab active" data-tab="main-rs" role="tab" aria-selected="true">
+            <svg class="icon ticon"><use href="#i-file"/></svg>
+            <span class="tab-name">main.rs</span>
+            <span class="mod-dot"></span>
+            <button class="tab-close" aria-label="Close tab"><svg class="icon"><use href="#i-x"/></svg></button>
+          </div>
+          <div class="tab modified" data-tab="lib-rs" role="tab" aria-selected="false">
+            <svg class="icon ticon"><use href="#i-file"/></svg>
+            <span class="tab-name">lib.rs</span>
+            <span class="mod-dot"></span>
+            <button class="tab-close" aria-label="Close tab"><svg class="icon"><use href="#i-x"/></svg></button>
+          </div>
+          <div class="tab" data-tab="conf-json" role="tab" aria-selected="false">
+            <svg class="icon ticon"><use href="#i-json"/></svg>
+            <span class="tab-name">tauri.conf.json</span>
+            <span class="mod-dot"></span>
+            <button class="tab-close" aria-label="Close tab"><svg class="icon"><use href="#i-x"/></svg></button>
+          </div>
+        </div>
+
+        <div class="breadcrumb" id="breadcrumb"></div>
+
+        <!-- #editor-surface — the editor engine mount point.
+             engine.js builds buffers, tokens, caret, selection and input here.
+             The notice bar is a sibling of .code (renderAll wipes codeEl only). -->
+        <div id="editor-surface">
+          <div class="ed-notice" id="ed-notice" hidden>
+            <span class="ed-notice-text"></span>
+            <button class="ed-notice-x" aria-label="Dismiss notice">×</button>
+          </div>
+          <!-- engine.js mounts here: buffers, tokens, caret, selection, input.
+               Everything else inside is built at runtime. -->
+        </div>
+
+        <!-- ============ settings (single column) ============ -->
+        <section class="settings-view" hidden>
+          <div class="settings-scroll">
+            <h1 class="set-title">Settings</h1>
+
+            <div class="set-group">
+              <h2>Appearance</h2>
+              <div class="set-row">
+                <div class="set-info">
+                  <div class="set-label">Color theme</div>
+                  <div class="set-desc">Applies immediately across the window</div>
+                </div>
+                <div class="theme-cards">
+                  <button class="theme-card" data-theme-set="dark">
+                    <span class="tc-preview tc-dark"><i class="p-side"></i><i class="p-l1"></i><i class="p-l2"></i><i class="p-acc"></i></span>
+                    <span class="tc-name">Lumen Dark</span>
+                    <svg class="icon tc-check"><use href="#i-check"/></svg>
+                  </button>
+                  <button class="theme-card" data-theme-set="light">
+                    <span class="tc-preview tc-light"><i class="p-side"></i><i class="p-l1"></i><i class="p-l2"></i><i class="p-acc"></i></span>
+                    <span class="tc-name">Lumen Light</span>
+                    <svg class="icon tc-check"><use href="#i-check"/></svg>
+                  </button>
+                  <button class="theme-card" data-theme-set="midnight">
+                    <span class="tc-preview tc-mid"><i class="p-side"></i><i class="p-l1"></i><i class="p-l2"></i><i class="p-acc"></i></span>
+                    <span class="tc-name">Lumen Midnight</span>
+                    <svg class="icon tc-check"><use href="#i-check"/></svg>
+                  </button>
+                </div>
+              </div>
+              <div class="set-row">
+                <div class="set-info">
+                  <div class="set-label">Font size</div>
+                  <div class="set-desc">Code editor, in pixels</div>
+                </div>
+                <div class="stepper">
+                  <button id="fs-dec" aria-label="Decrease font size">−</button>
+                  <span id="fs-value">13.5</span>
+                  <button id="fs-inc" aria-label="Increase font size">+</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="set-group">
+              <h2>Editor</h2>
+              <div class="set-row">
+                <div class="set-info"><div class="set-label">Ligatures</div><div class="set-desc">Render =&gt; and -&gt; as single glyphs</div></div>
+                <button class="sw on" id="sw-liga" role="switch" aria-checked="true" aria-label="Ligatures"></button>
+              </div>
+              <div class="set-row">
+                <div class="set-info"><div class="set-label">Indent guides</div><div class="set-desc">Faint rules at each nesting level</div></div>
+                <button class="sw on" id="sw-guides" role="switch" aria-checked="true" aria-label="Indent guides"></button>
+              </div>
+              <div class="set-row">
+                <div class="set-info"><div class="set-label">Minimap</div><div class="set-desc">Off by default — the code is the hero</div></div>
+                <button class="sw" id="sw-minimap" role="switch" aria-checked="false" aria-label="Minimap"></button>
+              </div>
+            </div>
+
+            <div class="set-group">
+              <h2>Files</h2>
+              <div class="set-row">
+                <div class="set-info"><div class="set-label">Auto save</div><div class="set-desc">Write to disk after 1.2s of inactivity</div></div>
+                <button class="sw on" id="sw-autosave" role="switch" aria-checked="true" aria-label="Auto save"></button>
+              </div>
+              <div class="set-row">
+                <div class="set-info"><div class="set-label">Confirm before closing modified tabs</div><div class="set-desc">Ask when unsaved changes would be lost</div></div>
+                <button class="sw" id="sw-confirm" role="switch" aria-checked="false" aria-label="Confirm before closing"></button>
+              </div>
+            </div>
+
+            <div class="set-group">
+              <h2>About</h2>
+              <p class="set-about">TenCode 0.1.0 — built on Tauri 2, Rust and the web.<br />A calmer place to write code.</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- ============ welcome / empty state ============ -->
+        <section class="welcome-view" hidden>
+          <div class="welcome-inner">
+            <div class="w-mark" aria-hidden="true">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6-5 6 5 6"/><path d="m15 6 5 6-5 6"/></svg>
+            </div>
+            <div class="w-title">TenCode <span class="w-ver">0.1.0</span></div>
+            <p class="w-tag">A calm, fast editor for focused work.</p>
+            <div class="w-actions">
+              <button class="btn btn-accent" data-act="open-folder"><svg class="icon"><use href="#i-folder"/></svg>Open Folder…</button>
+              <button class="btn btn-ghost" data-act="clone">Clone Repository…</button>
+            </div>
+            <div class="w-recent">
+              <div class="w-cap">Recent</div>
+              <button class="w-recent-row" data-act="open-folder"><span class="wr-name">ten-code</span><span class="wr-path">~/dev/ten-code</span></button>
+              <button class="w-recent-row" data-act="open-folder"><span class="wr-name">lumen-theme</span><span class="wr-path">~/work/lumen-theme</span></button>
+              <button class="w-recent-row" data-act="open-folder"><span class="wr-name">rust-playground</span><span class="wr-path">~/sandbox/rust-playground</span></button>
+            </div>
+            <div class="w-hints">
+              <span><kbd class="kbd" data-kb="palette">Ctrl K</kbd> Command palette</span>
+              <span><kbd class="kbd" data-kb="files">Ctrl P</kbd> Quick open</span>
+              <span><kbd class="kbd" data-kb="terminal">Ctrl `</kbd> Terminal</span>
+            </div>
+          </div>
+        </section>
+
+        <div class="resizer resizer-h" data-resize="panel" aria-hidden="true"></div>
+
+        <!-- ============ bottom panel ============ -->
+        <section class="panel" aria-label="Panel">
+          <div class="panel-tabs">
+            <button class="ptab active" data-ptab="terminal">Terminal</button>
+            <button class="ptab" data-ptab="problems">Problems <span class="pcount">2</span></button>
+            <button class="ptab" data-ptab="output">Output</button>
+            <span class="ptab-spacer"></span>
+            <button class="ptool" aria-label="New terminal" title="New terminal"><svg class="icon"><use href="#i-plus"/></svg></button>
+          </div>
+          <div class="panel-body">
+            <div class="pterm" data-pv="terminal">
+<div class="tl"><span class="t-dir">~/dev/ten-code</span> <span class="t-sigil">$</span> <span class="t-cmd">cargo tauri dev</span></div>
+<div class="tl dim">   Compiling ten-code v0.1.0 (/home/dev/ten-code/src-tauri)</div>
+<div class="tl dim">    Finished `dev` profile [unoptimized + debuginfo] in 4.72s</div>
+<div class="tl dim">     Running `target/debug/ten-code`</div>
+<div class="tl dim">INFO [ten-code] window created · 1240×800 · frameless</div>
+<div class="tl"><span class="t-dir">~/dev/ten-code</span> <span class="t-sigil">$</span> <span class="t-caret"></span></div>
+            </div>
+            <div class="pprob" data-pv="problems" hidden>
+              <div class="prow"><svg class="icon pwarn"><use href="#i-warning"/></svg><span class="pmsg">unused import: <code>Manager</code></span><span class="psrc">src/main.rs:1</span></div>
+              <div class="prow"><svg class="icon pwarn"><use href="#i-warning"/></svg><span class="pmsg">field <code>watchers</code> is never read</span><span class="psrc">src/main.rs:16</span></div>
+            </div>
+            <div class="pout" data-pv="output" hidden>
+<div class="tl dim">[12:04:11] editor: opened src/main.rs (1.2 KB)</div>
+<div class="tl dim">[12:04:11] lsp: rust-analyzer started (pid 8214)</div>
+<div class="tl dim">[12:04:13] watcher: 3 handles attached to ~/dev/ten-code</div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <!-- ============ status bar (22px) ============ -->
+    <footer class="statusbar">
+      <div class="sb-left">
+        <span class="sb-nofolder" hidden>No folder opened</span>
+        <span class="sb-proj">
+          <button class="sb-item" data-act="git-view"><svg class="icon"><use href="#i-git-branch"/></svg><span>main</span></button>
+          <button class="sb-item" data-act="sync" aria-label="Synchronize"><svg class="icon"><use href="#i-sync"/></svg></button>
+          <button class="sb-item" data-act="problems"><svg class="icon"><use href="#i-error"/></svg><span>0</span></button>
+          <button class="sb-item" data-act="problems"><svg class="icon"><use href="#i-warning"/></svg><span>2</span></button>
+        </span>
+      </div>
+      <div class="sb-right">
+        <span class="sb-ed">
+          <button class="sb-item" id="sb-pos"><span>Ln 24, Col 17</span></button>
+          <button class="sb-item"><span>Spaces: 4</span></button>
+          <button class="sb-item"><span>UTF-8</span></button>
+          <button class="sb-item" id="sb-lang"><span>Rust</span></button>
+        </span>
+        <span class="ready-dot" title="Ready"></span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- ============ command palette / quick open ============ -->
+  <div class="scrim" id="scrim" hidden></div>
+  <div class="palette" id="palette" role="dialog" aria-label="Command palette" hidden>
+    <div class="pal-input-row">
+      <svg class="icon" id="pal-mode-icon"><use href="#i-command"/></svg>
+      <input id="pal-input" type="text" spellcheck="false" autocomplete="off" placeholder="Type a command…" aria-label="Search commands" />
+      <kbd class="kbd">esc</kbd>
+    </div>
+    <div class="pal-results" id="pal-results" role="listbox"></div>
+    <div class="pal-foot">
+      <span class="pal-mode" id="pal-mode">Command</span>
+      <span class="pal-hint"><kbd class="kbd">↑</kbd><kbd class="kbd">↓</kbd> navigate · <kbd class="kbd">↵</kbd> run · <kbd class="kbd">esc</kbd> dismiss</span>
+    </div>
+  </div>
+
+  <script src="engine.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

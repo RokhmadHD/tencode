@@ -1,0 +1,163 @@
+/* ==========================================================================
+   layout.css — the app shell: grid frames, view switching, resizers,
+   scrollbars. Widgets live in components.css.
+   ========================================================================== */
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
+html, body { height: 100%; }
+body {
+  margin: 0;
+  min-width: 900px;
+  min-height: 560px;
+  overflow: hidden;
+  font-family: var(--font-ui);
+  font-size: var(--fs-ui);
+  color: var(--text);
+  background: var(--bg-app);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+::selection { background: var(--selection); }
+:focus { outline: none; }
+:focus-visible { outline: 1px solid var(--accent-dim); outline-offset: -1px; }
+
+/* thin, quiet scrollbars */
+* { scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; }
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar);
+  background-clip: content-box;
+  border: 3px solid transparent;
+  border-radius: 6px;
+}
+::-webkit-scrollbar-thumb:hover { background: var(--scrollbar-hover); background-clip: content-box; }
+::-webkit-scrollbar-corner { background: transparent; }
+
+/* ---------- shell grid ---------- */
+.app {
+  height: 100vh;
+  height: 100dvh;
+  display: grid;
+  grid-template-columns: var(--h-rail) minmax(0, 1fr);
+  grid-template-rows: var(--h-titlebar) minmax(0, 1fr) var(--h-statusbar);
+  grid-template-areas:
+    "titlebar titlebar"
+    "rail     main"
+    "status   status";
+}
+
+.titlebar { grid-area: titlebar; }
+.rail     { grid-area: rail; }
+.status   { grid-area: status; }
+.statusbar { grid-area: status; }
+
+.main {
+  grid-area: main;
+  display: grid;
+  grid-template-columns: var(--w-sidebar) 4px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+}
+/* explicit tracks so hidden siblings never re-flow the workspace */
+.sidebar  { grid-column: 1; grid-row: 1; }
+.resizer-v { grid-column: 2; grid-row: 1; }
+.workspace { grid-column: 3; grid-row: 1; }
+
+.sidebar { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.workspace { min-width: 0; min-height: 0; }
+
+/* ---------- workspace rows (explicit placement keeps rows stable) ---------- */
+.workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: var(--h-tabs) var(--h-breadcrumb) minmax(0, 1fr) auto auto;
+}
+.tabbar        { grid-area: 1 / 1; }
+.breadcrumb    { grid-area: 2 / 1; }
+#editor-surface,
+.settings-view,
+.welcome-view  { grid-area: 3 / 1; }
+.resizer-h     { grid-area: 4 / 1; }
+.panel         { grid-area: 5 / 1; height: var(--h-panel); }
+
+/* panel closed → its rows vanish */
+.app:not(.panel-open) .workspace { grid-template-rows: var(--h-tabs) var(--h-breadcrumb) minmax(0, 1fr) 0 0; }
+
+/* settings / welcome screens replace editor chrome entirely */
+.app.screen-settings .workspace,
+.app.screen-welcome .workspace { grid-template-rows: minmax(0, 1fr); }
+/* out-rank the #editor-surface base placement in single-row modes */
+.app.zen #editor-surface,
+.app.screen-settings #editor-surface,
+.app.screen-welcome #editor-surface,
+.app.screen-settings .settings-view,
+.app.screen-welcome .welcome-view { grid-area: 1 / 1; }
+.app.screen-settings .tabbar,
+.app.screen-settings .breadcrumb,
+.app.screen-settings #editor-surface,
+.app.screen-settings .resizer-h,
+.app.screen-settings .panel,
+.app.screen-welcome .tabbar,
+.app.screen-welcome .breadcrumb,
+.app.screen-welcome #editor-surface,
+.app.screen-welcome .resizer-h,
+.app.screen-welcome .panel,
+.app.screen-welcome .sidebar,
+.app.screen-welcome .resizer-v { display: none; }
+.app.screen-welcome .main { grid-template-columns: 0 0 minmax(0, 1fr); }
+
+/* ---------- sidebar collapsed ---------- */
+.app.sidebar-collapsed .main { grid-template-columns: 0 0 minmax(0, 1fr); }
+.app.sidebar-collapsed .sidebar,
+.app.sidebar-collapsed .resizer-v { display: none; }
+
+/* ---------- zen mode: chrome disappears ---------- */
+.app.zen {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  grid-template-areas: "main";
+}
+.app.zen .titlebar,
+.app.zen .rail,
+.app.zen .statusbar { display: none; }
+.app.zen .main { grid-template-columns: 0 0 minmax(0, 1fr); }
+.app.zen .sidebar,
+.app.zen .resizer-v,
+.app.zen .tabbar,
+.app.zen .breadcrumb,
+.app.zen .resizer-h,
+.app.zen .panel { display: none; }
+.app.zen .workspace { grid-template-rows: minmax(0, 1fr); }
+
+/* ---------- sidebar views ---------- */
+.side-view { display: none; }
+.sidebar[data-view="explorer"] .side-view[data-sv="explorer"],
+.sidebar[data-view="search"]  .side-view[data-sv="search"],
+.sidebar[data-view="git"]     .side-view[data-sv="git"],
+.sidebar[data-view="ext"]     .side-view[data-sv="ext"] { display: flex; }
+
+/* ---------- resizers ---------- */
+.resizer { position: relative; z-index: 5; }
+.resizer-v { cursor: col-resize; }
+.resizer-h { cursor: row-resize; height: 4px; }
+.resizer::after { content: ""; position: absolute; inset: -3px; }
+.resizer::before {
+  content: "";
+  position: absolute;
+  background: transparent;
+  transition: background var(--t-fast) var(--ease);
+}
+.resizer-v::before { top: 0; bottom: 0; left: 1px; width: 2px; }
+.resizer-h::before { left: 0; right: 0; top: 1px; height: 2px; }
+.resizer:hover::before { background: var(--accent-dim); }
+
+body.dragging { user-select: none; }
+body.dragging[data-drag="col"] { cursor: col-resize; }
+body.dragging[data-drag="row"] { cursor: row-resize; }
+
+/* no-guides toggle (Settings → Editor) */
+.no-guides .lc { background-image: none !important; }
