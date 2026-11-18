@@ -47,6 +47,10 @@ ok('passThrough: app keys', () => {
   assert(pt({ key: '+', code: 'NumpadAdd', ctrlKey: true }));
   assert(pt({ key: ',', code: 'Comma', ctrlKey: true }));
   assert(pt({ key: 's', code: 'KeyS', metaKey: true }));      // macOS Cmd is the app's
+  assert(pt({ key: '1', code: 'Digit1', ctrlKey: true }));    // focus editor group 1
+  assert(pt({ key: 'F6', code: 'F6' }));                      // next editor group
+  assert(pt({ key: 'F6', code: 'F6', shiftKey: true }));      // previous editor group
+  assert(pt({ key: '\\', code: 'Backslash', metaKey: true }));  // macOS: Cmd+\ splits
 });
 
 ok('passThrough: shell keys stay with the shell', () => {
@@ -60,6 +64,13 @@ ok('passThrough: shell keys stay with the shell', () => {
   assert(!pt({ key: '\\', code: 'Backslash', ctrlKey: true, altKey: true }));   // AltGr-ish
   assert(!pt({ key: '=', code: 'Equal', ctrlKey: true, altKey: true }));        // AltGr never zooms
   assert(!pt({ key: 'c', code: 'KeyC', metaKey: true }));          // Cmd+C copy stays with xterm
+  assert(!pt({ key: '2', code: 'Digit2', ctrlKey: true }));        // NUL stays with the shell
+  assert(!pt({ key: '3', code: 'Digit3', ctrlKey: true }));
+  assert(!pt({ key: '4', code: 'Digit4', ctrlKey: true }));        // 0x1C, same as Ctrl+\
+  assert(!pt({ key: '\\', code: 'Backslash', ctrlKey: true }));     // SIGQUIT stays with the shell
+  assert(!pt({ key: '1', code: 'Digit1', ctrlKey: true, shiftKey: true }));
+  assert(!pt({ key: 'F5', code: 'F5' }));
+  assert(!pt({ key: 'F6', code: 'F6', ctrlKey: true }));
   assert(!pt({ key: 'a', code: 'KeyA' }));
   assert(!pt({ key: '`', code: 'Backquote' }));                    // plain backtick types a backtick
 });

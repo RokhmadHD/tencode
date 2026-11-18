@@ -52,6 +52,49 @@
   </svg>
 
   <div class="app" id="app">
+    <!-- ============ find / replace widget (engine.js "find" section) ============ -->
+    <div class="find-widget" id="find-widget" role="search" aria-label="Find in file">
+      <button class="fw-btn fw-expand" id="fw-expand" type="button" aria-label="Toggle replace" aria-expanded="false" title="Toggle replace (Ctrl+H)" tabindex="-1">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>
+      </button>
+      <div class="fw-rows">
+        <div class="fw-row">
+          <div class="search-field fw-field">
+            <input id="fw-find" type="text" placeholder="Find" spellcheck="false" autocomplete="off" aria-label="Find" />
+            <button class="opt fw-opt" type="button" data-fw="cs" aria-pressed="false" aria-label="Match case" title="Match case (Alt+C)" tabindex="-1">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m2.5 17 4.5-11 4.5 11"/><path d="M4 13h6"/><circle cx="17.5" cy="14.5" r="2.5"/><path d="M20 12v5"/></svg>
+            </button>
+            <button class="opt fw-opt" type="button" data-fw="word" aria-pressed="false" aria-label="Whole word" title="Whole word (Alt+W)" tabindex="-1">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5v3M21 5v3"/><path d="M3 8h0M21 8h0"/><path d="m5 19 3-8 3 8"/><path d="M6 16.5h4"/><path d="M14 11v8"/><path d="M14 13.5a2.5 2.5 0 0 1 5 0V15a2 2 0 0 1-2 2 2 2 0 0 1-3-1.5"/></svg>
+            </button>
+            <button class="opt fw-opt" type="button" data-fw="regex" aria-pressed="false" aria-label="Regular expression" title="Regular expression (Alt+R)" tabindex="-1">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3v10"/><path d="m12.7 5.5 8.6 5"/><path d="m12.7 10.5 8.6-5"/><rect x="4" y="16" width="4" height="4" rx="0.5"/></svg>
+            </button>
+          </div>
+          <span class="fw-count" id="fw-count" aria-live="polite"></span>
+          <button class="fw-btn" id="fw-prev" type="button" aria-label="Previous match" title="Previous match (Shift+Enter)" tabindex="-1">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m6 15 6-6 6 6"/></svg>
+          </button>
+          <button class="fw-btn" id="fw-next" type="button" aria-label="Next match" title="Next match (Enter)" tabindex="-1">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+          <button class="fw-btn" id="fw-close" type="button" aria-label="Close find" title="Close (Esc)" tabindex="-1">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+          </button>
+        </div>
+        <div class="fw-row fw-rep-row">
+          <div class="search-field fw-field">
+            <input id="fw-repl" type="text" placeholder="Replace" spellcheck="false" autocomplete="off" aria-label="Replace" />
+          </div>
+          <button class="fw-btn" id="fw-rep-one" type="button" aria-label="Replace" title="Replace (Enter)" tabindex="-1">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6"/><path d="M20 4 11 13"/><path d="M4 12v6a2 2 0 0 0 2 2h6"/></svg>
+          </button>
+          <button class="fw-btn" id="fw-rep-all" type="button" aria-label="Replace all" title="Replace all (Ctrl+Alt+Enter)" tabindex="-1">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6"/><path d="M20 4 11 13"/><path d="M4 8v10a2 2 0 0 0 2 2h4"/><path d="M4 4h4"/></svg>
+          </button>
+        </div>
+      </div>
+    </div>
 
     <!-- ============ titlebar (36px, frameless drag region) ============ -->
     <header class="titlebar" data-tauri-drag-region>
@@ -313,84 +356,9 @@
       <!-- ============ workspace ============ -->
       <div class="workspace">
 
-        <div class="tabbar" role="tablist" aria-label="Open editors">
-          <div class="tab active" data-tab="main-rs" role="tab" aria-selected="true">
-            <svg class="icon ticon"><use href="#i-file"/></svg>
-            <span class="tab-name">main.rs</span>
-            <span class="mod-dot"></span>
-            <button class="tab-close" aria-label="Close tab"><svg class="icon"><use href="#i-x"/></svg></button>
-          </div>
-          <div class="tab modified" data-tab="lib-rs" role="tab" aria-selected="false">
-            <svg class="icon ticon"><use href="#i-file"/></svg>
-            <span class="tab-name">lib.rs</span>
-            <span class="mod-dot"></span>
-            <button class="tab-close" aria-label="Close tab"><svg class="icon"><use href="#i-x"/></svg></button>
-          </div>
-          <div class="tab" data-tab="conf-json" role="tab" aria-selected="false">
-            <svg class="icon ticon"><use href="#i-json"/></svg>
-            <span class="tab-name">tauri.conf.json</span>
-            <span class="mod-dot"></span>
-            <button class="tab-close" aria-label="Close tab"><svg class="icon"><use href="#i-x"/></svg></button>
-          </div>
-        </div>
-
-        <div class="breadcrumb" id="breadcrumb"></div>
-
-        <!-- #editor-surface — the editor engine mount point.
-             engine.js builds buffers, tokens, caret, selection and input here.
-             The notice bar is a sibling of .code (renderAll wipes codeEl only). -->
-        <div id="editor-surface">
-          <div class="ed-notice" id="ed-notice" hidden>
-            <span class="ed-notice-text"></span>
-            <button class="ed-notice-x" aria-label="Dismiss notice">×</button>
-          </div>
-          <!-- engine.js mounts here: buffers, tokens, caret, selection, input.
-               Everything else inside is built at runtime. -->
-        </div>
-
-        <!-- ============ find / replace widget (engine.js "find" section) ============ -->
-        <div class="find-widget" id="find-widget" role="search" aria-label="Find in file">
-          <button class="fw-btn fw-expand" id="fw-expand" type="button" aria-label="Toggle replace" aria-expanded="false" title="Toggle replace (Ctrl+H)" tabindex="-1">
-            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>
-          </button>
-          <div class="fw-rows">
-            <div class="fw-row">
-              <div class="search-field fw-field">
-                <input id="fw-find" type="text" placeholder="Find" spellcheck="false" autocomplete="off" aria-label="Find" />
-                <button class="opt fw-opt" type="button" data-fw="cs" aria-pressed="false" aria-label="Match case" title="Match case (Alt+C)" tabindex="-1">
-                  <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m2.5 17 4.5-11 4.5 11"/><path d="M4 13h6"/><circle cx="17.5" cy="14.5" r="2.5"/><path d="M20 12v5"/></svg>
-                </button>
-                <button class="opt fw-opt" type="button" data-fw="word" aria-pressed="false" aria-label="Whole word" title="Whole word (Alt+W)" tabindex="-1">
-                  <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5v3M21 5v3"/><path d="M3 8h0M21 8h0"/><path d="m5 19 3-8 3 8"/><path d="M6 16.5h4"/><path d="M14 11v8"/><path d="M14 13.5a2.5 2.5 0 0 1 5 0V15a2 2 0 0 1-2 2 2 2 0 0 1-3-1.5"/></svg>
-                </button>
-                <button class="opt fw-opt" type="button" data-fw="regex" aria-pressed="false" aria-label="Regular expression" title="Regular expression (Alt+R)" tabindex="-1">
-                  <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3v10"/><path d="m12.7 5.5 8.6 5"/><path d="m12.7 10.5 8.6-5"/><rect x="4" y="16" width="4" height="4" rx="0.5"/></svg>
-                </button>
-              </div>
-              <span class="fw-count" id="fw-count" aria-live="polite"></span>
-              <button class="fw-btn" id="fw-prev" type="button" aria-label="Previous match" title="Previous match (Shift+Enter)" tabindex="-1">
-                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m6 15 6-6 6 6"/></svg>
-              </button>
-              <button class="fw-btn" id="fw-next" type="button" aria-label="Next match" title="Next match (Enter)" tabindex="-1">
-                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
-              </button>
-              <button class="fw-btn" id="fw-close" type="button" aria-label="Close find" title="Close (Esc)" tabindex="-1">
-                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
-              </button>
-            </div>
-            <div class="fw-row fw-rep-row">
-              <div class="search-field fw-field">
-                <input id="fw-repl" type="text" placeholder="Replace" spellcheck="false" autocomplete="off" aria-label="Replace" />
-              </div>
-              <button class="fw-btn" id="fw-rep-one" type="button" aria-label="Replace" title="Replace (Enter)" tabindex="-1">
-                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6"/><path d="M20 4 11 13"/><path d="M4 12v6a2 2 0 0 0 2 2h6"/></svg>
-              </button>
-              <button class="fw-btn" id="fw-rep-all" type="button" aria-label="Replace all" title="Replace all (Ctrl+Alt+Enter)" tabindex="-1">
-                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6"/><path d="M20 4 11 13"/><path d="M4 8v10a2 2 0 0 0 2 2h4"/><path d="M4 4h4"/></svg>
-              </button>
-            </div>
-          </div>
-        </div>
+        <!-- #groups — editor groups. split.js builds one .egroup per group (tab bar, breadcrumb,
+             .ed-body); engine.js mounts one editor view into each .ed-body. -->
+        <div id="groups" class="groups" data-dir="h"></div>
         <!-- ============ settings (single column) ============ -->
         <section class="settings-view" hidden>
           <div class="settings-scroll">
@@ -606,7 +574,10 @@
 
   <script src="vendor/xterm/xterm.js"></script>
   <script src="vendor/xterm/addon-fit.js"></script>
+  <script src="viewsync.js"></script>
   <script src="engine.js"></script>
+  <script src="groups.js"></script>
+  <script src="split.js"></script>
   <script src="terminal.js"></script>
   <script src="app.js"></script>
 </body>

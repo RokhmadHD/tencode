@@ -32,6 +32,9 @@
     if (alt && !mod && !shift && /^Digit[1-8]$/.test(e.code || '')) return true; // dev screens
     if (zoomDir && zoomDir(e) !== null) return true;                              // zoom in/out/reset
     if (mod && !alt && !shift && e.key === ',') return true;                      // settings
+    // editor groups: Ctrl+1 and F6 are the way back to the editor; Ctrl+2/3/4 and Ctrl+\ are shell control bytes (NUL, FS)
+    if (ctrl && !meta && !alt && !shift && e.code === 'Digit1') return true;
+    if (!mod && !alt && e.code === 'F6') return true;
     if (meta && !ctrl && !alt && !['c', 'v', 'x', 'a'].includes(key)) return true; // macOS: Cmd is the app's
     return false;
   }

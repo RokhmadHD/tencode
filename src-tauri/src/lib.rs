@@ -52,6 +52,16 @@ pub struct SessionData {
     /// Index into `tabs`; `#[serde(default)]` keeps old/empty sessions loadable.
     #[serde(default)]
     pub active_tab: usize,
+    /// v2 editor groups, `[{ tabs: [path], active: index }]`. Kept as raw JSON so one bad value
+    /// can never make the whole file unreadable; the frontend (groups.js) validates it.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub groups: serde_json::Value,
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub active_group: serde_json::Value,
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub ratios: serde_json::Value,
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub dir: serde_json::Value,
 }
 
 /// Canonical root of the opened workspace; every file operation is confined to it.
@@ -1217,6 +1227,57 @@ async fn term_kill_all(app: AppHandle) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_session(raw: &str) -> Option<SessionData> {
+        serde_json::from_str(raw).ok()
+    }
+
+    #[test]
+    fn session_v1_loads_with_null_group_fields() {
+        let s = parse_session(r#"{"version":1,"tabs":["/a","/b"],"activeTab":1}"#).unwrap();
+        assert_eq!(s.tabs, vec!["/a", "/b"]);
+        assert_eq!(s.active_tab, 1);
+        assert!(s.groups.is_null() && s.active_group.is_null() && s.ratios.is_null() && s.dir.is_null());
+        // old files stay byte-compatible: new fields are not written when absent
+        let out = serde_json::to_string(&s).unwrap();
+        assert!(!out.contains("groups") && !out.contains("ratios"));
+    }
+
+    #[test]
+    fn session_v2_round_trips() {
+        let raw = r#"{"version":2,"tabs":["/a"],"activeTab":0,"groups":[{"tabs":["/a"],"active":0},{"tabs":["/b","/a"],"active":1}],"activeGroup":1,"ratios":[0.3,0.7],"dir":"v"}"#;
+        let s = parse_session(raw).unwrap();
+        let back: serde_json::Value = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        let orig: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(back, orig);
+    }
+
+    #[test]
+    fn session_unknown_fields_are_ignored() {
+        let s = parse_session(r#"{"version":2,"tabs":[],"activeTab":0,"future":{"x":1}}"#).unwrap();
+        assert!(s.tabs.is_empty());
+    }
+
+    #[test]
+    fn session_garbage_group_fields_still_return_tabs() {
+        let s = parse_session(
+            r#"{"version":2,"tabs":["/a","/b"],"activeTab":1,"groups":"x","activeGroup":-1,"ratios":[null,"x"],"dir":5}"#,
+        )
+        .unwrap();
+        assert_eq!(s.tabs, vec!["/a", "/b"]);
+        assert_eq!(s.active_tab, 1);
+    }
+
+    #[test]
+    fn session_file_round_trip_on_disk() {
+        let tmp = Tmp::new();
+        let root = tmp.0.to_string_lossy().to_string();
+        let s = parse_session(r#"{"version":2,"tabs":["/a"],"activeTab":0,"groups":[{"tabs":["/a"],"active":0}],"dir":"h"}"#).unwrap();
+        save_session(root.clone(), s).unwrap();
+        let loaded = load_session(root).unwrap().unwrap();
+        assert_eq!(loaded.groups[0]["tabs"][0], "/a");
+        assert_eq!(loaded.dir, "h");
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static SEQ: AtomicUsize = AtomicUsize::new(0);

@@ -378,13 +378,21 @@ html[data-platform="mac"] .linux-controls { display: none; }
   padding: 0 8px;
   background: var(--bg-editor);
   user-select: none;
+  /* scrolls sideways (wheel, drag, trackpad); the 3px bar is reserved in both states so nothing shifts */
+  scrollbar-width: auto; scrollbar-color: auto;   /* the global thin/color rule would disable the ::-webkit-scrollbar styling */
 }
+.tabbar:not(.ovf) { padding-bottom: 3px; }
+.tabbar::-webkit-scrollbar { height: 3px; width: 0; }
+.tabbar::-webkit-scrollbar-track { background: transparent; }
+.tabbar::-webkit-scrollbar-thumb { background: transparent; border: 0; border-radius: 3px; }
+.tabbar:hover::-webkit-scrollbar-thumb { background: var(--scrollbar-hover); }
+.tabbar::-webkit-scrollbar-thumb:hover { background: var(--text-faint); }
 
 .tab {
   position: relative;
   display: flex; align-items: center; gap: 7px;
   padding: 0 8px 0 11px;
-  max-width: 200px;
+  flex: none; max-width: 200px; min-width: 0;
   font-size: 12.5px;
   color: var(--text-muted);
   cursor: pointer;
@@ -435,8 +443,8 @@ html[data-platform="mac"] .linux-controls { display: none; }
 .crumb-sym { color: var(--text-muted); }
 
 /* ============================== editor ============================== */
-#editor-surface {
-  position: relative;              /* anchor for the hidden input */
+.ed-surface {
+  position: absolute; inset: 0;    /* fills its group's .ed-body; anchor for the hidden input */
   overflow: auto;
   background: var(--bg-editor);
 }
@@ -885,7 +893,7 @@ html[data-platform="mac"] .linux-controls { display: none; }
 }
 /* ============================ find / replace ============================ */
 .find-widget {
-  grid-area: 3 / 1; justify-self: end; align-self: start;
+  position: absolute; top: 0; right: 0;   /* inside the focused group's .ed-body (engine.js moves it) */
   z-index: 6; margin: 8px 22px 0 0;
   display: flex; align-items: flex-start; gap: 2px;
   padding: 6px;
@@ -900,7 +908,6 @@ html[data-platform="mac"] .linux-controls { display: none; }
   opacity: 1; visibility: visible; transform: none;
   transition: opacity 140ms var(--ease), transform 140ms var(--ease), visibility 0s;
 }
-.app.zen .find-widget { grid-area: 1 / 1; }
 .app.screen-settings .find-widget,
 .app.screen-welcome .find-widget,
 .app.no-buffer .find-widget { display: none; }
@@ -943,7 +950,7 @@ html[data-platform="mac"] .linux-controls { display: none; }
   box-shadow: 0 0 0 1px var(--accent);
 }
 /* all tabs closed (Tauri): nothing to type into, keep the surface empty */
-.app.no-buffer #editor-surface { visibility: hidden; }
+.app.no-buffer .ed-surface { visibility: hidden; }
 #zoom-hint {
   position: fixed; left: 50%; bottom: 36px; z-index: 120;
   transform: translateX(-50%);
@@ -1010,3 +1017,13 @@ html[data-platform="mac"] .linux-controls { display: none; }
 @media (prefers-reduced-motion: reduce) {
   .tsess, .tsess-x, .tempty-btn { transition: none; }
 }
+/* ============================ editor groups ============================ */
+.egroup:not(.focused) .tab.active::after { background: var(--border-strong); }
+.egroup:not(.focused) .sel-rect { opacity: 0.6; }
+.egroup:not(.focused) .tab.active .ticon { color: var(--text-faint); }
+.tab.dragging { opacity: 0.45; }
+.drop-ind { position: absolute; z-index: 30; pointer-events: none; opacity: 0; transition: opacity var(--t-fast) var(--ease); }
+.drop-ind.on { opacity: 1; }
+.drop-ind[data-kind="tab"] { width: 2px; background: var(--accent); }
+.drop-ind[data-kind="zone"] { background: var(--accent-soft); border: 1px solid var(--accent-dim); border-radius: 6px; }
+.app.no-liga .code { font-feature-settings: "calt" 0, "liga" 0; }

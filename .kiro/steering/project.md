@@ -7,7 +7,9 @@ Prinsip desain: minimal, gelap, keyboard-first, kode adalah fokus. Satu warna ak
 - `web/` frontend statis (`frontendDist: "../web"`). Hanya isi folder ini yang disematkan ke binary.
   - `index.html` shell DOM
   - `app.js` state, keybinding, palette, panel, wiring view
-  - `engine.js` engine editor: buffer, tokenizer (rust/json/toml/markdown/plain), caret, seleksi, undo, auto-pair, save
+  - `engine.js` engine editor: buffer bersama per path, tokenizer, `makeView` (satu EditorView per grup: caret, seleksi, undo, auto-pair, find), save
+  - `groups.js` model grup murni (UMD, `window.EditorGroups`; uji Node); `viewsync.js` sinkron view cermin (UMD, `window.ViewSync`); `split.js` DOM grup/tab/resizer/drag (`window.Split`)
+  - urutan skrip di `index.html`: xterm, addon-fit, `viewsync.js`, `engine.js`, `groups.js`, `split.js`, `terminal.js`, `app.js`
   - `tokens.css` design token + 3 tema via `[data-theme]` (Lumen Dark/Light/Midnight). Hanya variabel di sini.
   - `layout.css` grid shell, resizer, scrollbar
   - `components.css` titlebar, rail, tree, tab, editor, palette
@@ -15,7 +17,7 @@ Prinsip desain: minimal, gelap, keyboard-first, kode adalah fokus. Satu warna ak
   - `terminal.js` terminal terintegrasi (`window.TermPanel`, xterm.js); `vendor/xterm/` xterm 5.5.0 + addon-fit 0.10.0 (di-vendor, versi di `vendor/README.md`; update manual, tanpa npm)
 - `src-tauri/` backend Rust: `src/lib.rs` (semua command), `tauri.conf.json`, `capabilities/default.json`
 - `src-tauri/src/term_util.rs` helper murni terminal (UTF-8 carry, shell/cwd, wake predicate); command PTY ada di `lib.rs`. Dependency Rust tambahan: `portable-pty` dan `libc` (unix, sinyal grup).
-- `tools/` skrip dev di luar `web/` (`termtest.js`, `contrast.js`), tidak ikut binary.
+- `tools/` skrip dev di luar `web/` (`termtest.js`, `contrast.js`, `splittest.js`, `synctest.js`), tidak ikut binary.
 - `TASKS.md` status fase dan catatan teknis. Perbarui setelah menyelesaikan pekerjaan.
 
 ## Aturan

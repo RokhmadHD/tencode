@@ -32,3 +32,18 @@
 - Terminal keyboard: gerbang `TermPanel.owns(e) && !passThrough(e)` di dua listener keydown window app.js; daftar passthrough satu sumber (`passThrough` memakai `zoomDir` app.js). Ctrl+\` dicek lewat `e.code === 'Backquote'`. Jangan `preventDefault` di gerbang (xterm butuh tombolnya).
 - Terminal DOM: `.tterm` butuh `position: relative` (empty state `.tempty` absolute menutupi tombol panel kalau tidak). Mock `.pterm` dan `.tterm` dibedakan lewat `data-pv`; `init` mengganti ke `terminal-mock`/`terminal`. Jangan `fit()` pada pane `display:none` (ukuran 0). Font JetBrains Mono dimuat sebelum `term.open`; `remeasure()` setelah zoom/fonts.ready.
 - xterm menyisipkan elemen `<style>`; kalau CSP diketatkan nanti perlu `style-src 'unsafe-inline'`. `term.onBinary` tidak dipakai (backend menerima String UTF-8). Windows (ConPTY, powershell) belum teruji.
+
+- Split editor: model tab/grup ada di `groups.js` (diubah lewat `Split`), BUKAN di DOM. `state.activeTab` turunan dari `Split.activeId()` (di-set di `onChange`). Tidak ada lagi `$$('.tab')` sebagai model.
+- Satu sumbu layout global (`dir` h/v) + rasio; bukan pohon. Split Down saat layout horizontal ditolak dengan notice (pakai Toggle Layout Orientation). Maksimum 4 grup, juga dibatasi lebar (`capacity`, min 240 px / 160 px).
+- State tampilan (sel, goalCol, scroll) per (view, buffer) di `buf.vs`; buffer hanya isi/undo/dirty/token. `buf.shown` = jumlah view yang menampilkannya; `shadow/sigs` hanya ada bila `shown > 1` (jalur satu grup tidak berubah). Kunci koalesensi undo diawali id view.
+- `Engine.open` TIDAK menimpa buffer yang sedang tampil dan TIDAK menampilkan buffer; pemanggil wajib `Split.openTab/activate`. Umur buffer = jumlah tab pemegang (`Split.closeTab` -> `Engine.release` bila holders 0).
+- Rekey/rename: `Engine.rekey` sekali per id, lalu `Split.rekey` (semua grup). Hapus: `Engine.closeUnder` lalu `Split.closeUnder`.
+- View dibuat lazy oleh `Split.ensureViews()` (akhir `apply()`, hanya bila `#groups` terlihat); selama `hasView=false` operasi hanya mengubah model. Offset scroll hilang di `display:none`: engine mengingatnya per view dan `restoreScroll()` dipanggil saat tampil lagi.
+- `.collapsed` (Maximize/Zen) memakai ukuran 0 + `visibility:hidden`, bukan `display:none` (scroll tetap). Fokus textarea ditunda satu frame (`focusEditor`).
+- Widget find satu elemen, dipindah ke `.ed-body` grup aktif; dipindah ke `#app` sebelum view dihancurkan. Query/opsi dibagi; hanya `F.view` yang menggambar highlight.
+- `Ctrl+\` milik shell (SIGQUIT), jadi tidak di-passthrough dari terminal; hanya `Ctrl+1` dan `F6`. Layout papan ketik yang butuh AltGr untuk `\`: pakai palette. Ctrl+Shift+Z di editor tetap redo.
+- Split menduplikasi tab aktif ke grup baru yang disisipkan tepat setelah grup sumber; drag tab memakai pointer events (bukan HTML5 DnD) dan menghitung target dari geometri (`dropTarget`), bukan `elementFromPoint`.
+- Sesi v2: `fromSession` tidak pernah melempar (field buruk -> default); Rust menyimpan field grup sebagai `Value`.
+
+- Tab strip: `*{scrollbar-width:thin}` di layout.css mematikan styling `::-webkit-scrollbar`; `.tabbar` harus set `scrollbar-width:auto; scrollbar-color:auto`. Scrollbar 3px selalu dicadangkan (`.tabbar:not(.ovf){padding-bottom:3px}`) agar tinggi tab tidak berubah. Playwright headless menyembunyikan scrollbar kecuali `ignoreDefaultArgs:['--hide-scrollbars']`. Tab aktif di-reveal hanya saat aktif/jumlah/ukuran berubah (`revealRec`), bukan tiap render.
+- Drop zone: tepi hanya ditawarkan bila grup hasil muat (`G.capacity`); di jendela sempit (sidebar terbuka) 3 grup mungkin sudah tidak muat sehingga hanya center. `dropTarget` memakai `bodies[i].edges` dari `G.dropEdges`.

@@ -65,6 +65,8 @@ const KB = {
     find: 'Ctrl F', replace: 'Ctrl H',
     zoomIn: 'Ctrl +', zoomOut: 'Ctrl -', zoomReset: 'Ctrl 0',
     newTerm: 'Ctrl ⇧ `',
+    splitRight: 'Ctrl \\', moveTab: 'Ctrl ⇧ \\', focusNext: 'F6', focusPrev: 'Shift F6',
+    focusG1: 'Ctrl 1', focusG2: 'Ctrl 2', focusG3: 'Ctrl 3', focusG4: 'Ctrl 4',
   },
   mac: {
     palette: '⌘ K', paletteSP: '⌘⇧ P', files: '⌘ P', sidebar: '⌘ B',
@@ -75,6 +77,8 @@ const KB = {
     find: '⌘ F', replace: '⌘ H',
     zoomIn: '⌘ +', zoomOut: '⌘ -', zoomReset: '⌘ 0',
     newTerm: '⌃ ⇧ `',
+    splitRight: '⌘ \\', moveTab: '⌘⇧ \\', focusNext: 'F6', focusPrev: '⇧ F6',
+    focusG1: '⌘ 1', focusG2: '⌘ 2', focusG3: '⌘ 3', focusG4: '⌘ 4',
   },
 };
 
@@ -127,6 +131,8 @@ function apply() {
   $('#sb-lang span').textContent = lang || 'Plain Text';
   // real terminal: visible only when its panel tab is showing on the editor screen (idempotent)
   window.TermPanel?.setVisible(state.panelOpen && state.panelTab === 'terminal' && state.screen === 'editor' && !state.zen);
+  // editor groups: views are created lazily, once #groups is visible (boot, back from Settings/Welcome)
+  if (state.screen === 'editor') window.Split?.ensureViews();
 }
 
 /* ---------------------------------------------------------------- views */
@@ -167,79 +173,29 @@ function crumbsFor(id) {
   return CRUMBS[id] || [''];
 }
 
-const tabById = (id) => $$('.tab').find((t) => t.dataset.tab === id);
+const hasTab = (id) => !!window.Split?.hasTab(id);
 
-function renderCrumbs(parts) {
-  $('#breadcrumb').innerHTML = parts
-    .map((p, i) => {
-      const cls = i === parts.length - 1 && parts.length > 1 ? 'crumb-sym' : '';
-      const sep = i < parts.length - 1 ? '<span class="crumb-sep">›</span>' : '';
-      return `<span class="cb ${cls}">${esc(p)}</span>${sep}`;
-    })
-    .join('');
-}
-
+// focus a tab: in the active group when it holds the file, otherwise in the first group that does
 function activateTab(id) {
-  const tab = tabById(id);
-  if (!tab) return;
-  state.activeTab = id;
-  $$('.tab').forEach((t) => {
-    const on = t.dataset.tab === id;
-    t.classList.toggle('active', on);
-    t.setAttribute('aria-selected', on);
-  });
-  if (edNotice) edNotice.hidden = true;   // re-shown only if the next buffer carries a notice
-  window.Engine?.show(id);
-  renderCrumbs(crumbsFor(id));
-  apply();
-  restoreTreeMarks();
-  scheduleSessionSave();
+  const S = window.Split;
+  const gids = S ? S.groupsOf(id) : [];
+  if (!gids.length) return;
+  S.activate(gids.includes(S.activeGroup()) ? S.activeGroup() : gids[0], id);
 }
 
-function wireTab(t) {
-  t.addEventListener('click', (e) => {
-    if (e.target.closest('.tab-close')) { closeTab(t); return; }
-    activateTab(t.dataset.tab);
-  });
+// close a tab (default: the active group's active tab); a dirty buffer held by this tab alone asks first
+function closeTab(gid, id) {
+  const S = window.Split;
+  if (!S) return;
+  if (!id) ({ gid, id } = S.activeTab());
+  if (!id) return;
+  if (!TAURI && S.totalTabs() <= 1) return;   // browser mock keeps one tab alive
+  if (S.holders(id) === 1 && window.Engine?.isDirty(id) && !window.confirm(`Discard changes to ${S.tabName(id)}?`)) return;
+  S.closeTab(gid, id);
+  if (TAURI && S.totalTabs() === 0) setScreen('welcome');   // Tauri may run out of tabs; browser never does
 }
-
-function closeTab(t) {
-  if (!t) return;
-  if (!TAURI && $$('.tab').length <= 1) return;   // browser mock keeps one tab alive
-  // dirty buffers ask before discarding — the .modified class mirrors buf.dirty
-  const name = t.querySelector('.tab-name')?.textContent || t.dataset.tab;
-  if (t.classList.contains('modified') && !window.confirm(`Discard changes to ${name}?`)) return;
-  closeTabForce(t);
-  if (TAURI && !$('.tab')) setScreen('welcome');   // Tauri may run out of tabs; browser never does
-}
-// no confirm and never leaves the editor screen: delete uses it too, and the tree must stay visible
-function closeTabForce(t) {
-  const wasActive = state.activeTab === t.dataset.tab;
-  t.remove();
-  scheduleSessionSave();
-  if (!wasActive) return;
-  const next = $('.tab');
-  if (next) activateTab(next.dataset.tab);
-  else {
-    state.activeTab = null;
-    apply();
-  }
-}
-// build a tab row from the same markup the static mock uses
-function ensureTab(id, name) {
-  let t = tabById(id);
-  if (t) return t;
-  t = el(`<div class="tab" role="tab" aria-selected="false">
-    <svg class="icon ticon"><use href="#${iconFor(name)}"/></svg>
-    <span class="tab-name">${esc(name)}</span>
-    <span class="mod-dot"></span>
-    <button class="tab-close" aria-label="Close tab"><svg class="icon"><use href="#i-x"/></svg></button>
-  </div>`);
-  t.dataset.tab = id;
-  wireTab(t);
-  $('.tabbar').appendChild(t);
-  return t;
-}
+// register a tab in the active group without switching to it
+function ensureTab(id, name) { window.Split?.openTab(id, name, { activate: false }); }
 
 let untitledSeq = 0;   // Ctrl+N counter — tab id stays untitled:N until Save As assigns a path
 
@@ -254,25 +210,23 @@ function newUntitled() {
   activateTab(id);
 }
 
-// untitled → saved: Engine.setPath re-keyed the buffer, refresh the tab chrome
+// untitled → saved: Engine.setPath re-keyed the buffer, every group's tab follows
 function rekeyTab(id, path) {
   if (!window.Engine?.setPath(id, path)) return;
-  retabDom(id, path);
-  if (state.activeTab === id) state.activeTab = path;
-  renderCrumbs(crumbsFor(path));
+  window.Split?.rekey(id, path);
   restoreTreeMarks();
   scheduleSessionSave();
 }
-// tab chrome follows a re-keyed buffer (Save As, rename in the tree)
-function retabDom(id, path) {
-  const t = tabById(id);
-  if (!t) return;
-  const name = path.slice(path.lastIndexOf('/') + 1);
-  t.dataset.tab = path;
-  t.querySelector('.tab-name').textContent = name;
-  t.querySelector('.ticon use')?.setAttribute('href', `#${iconFor(name)}`);
+
+// browser mock: the three sample tabs
+function openMockTabs() {
+  const S = window.Split;
+  if (!S) return;
+  S.openTab('main-rs', 'main.rs', { activate: false });
+  S.openTab('lib-rs', 'lib.rs', { activate: false });
+  S.openTab('conf-json', 'tauri.conf.json', { activate: false });
+  activateTab('main-rs');
 }
-$$('.tab').forEach(wireTab);
 
 /* ----------------------------------------------------------------- tree */
 
@@ -492,8 +446,7 @@ async function fetchBranch(branch, path) {
 // open a file from the tree / search / git list: read -> buffer -> tab -> activate
 async function openPath(path, line = null) {
   if (!TAURI || !window.Engine) return;
-  const existing = tabById(path);
-  if (existing) {
+  if (hasTab(path)) {
     if (state.screen !== 'editor') setScreen('editor');
     activateTab(path);
     if (line != null) window.Engine.reveal(line, 0);
@@ -503,10 +456,10 @@ async function openPath(path, line = null) {
   try { text = await invoke('read_file', { path }); }
   catch { return; }                              // unreadable — ignore
   const name = path.slice(path.lastIndexOf('/') + 1);
+  if (hasTab(path)) { activateTab(path); return; }   // opened while the read was in flight
   window.Engine.open(path, name, langFor(name), text);
-  ensureTab(path, name);
+  window.Split.openTab(path, name);                     // active group, activates
   if (state.screen !== 'editor') setScreen('editor');
-  activateTab(path);
   if (line != null) window.Engine.reveal(line, 0);
   scheduleSessionSave();
 }
@@ -523,9 +476,8 @@ async function openFolder() {
   try { localStorage.setItem('tencode-root', root); } catch { /* private mode */ }
   treeCache.clear();
   gitMap = {};
-  $('.tabbar').innerHTML = '';
   window.Engine?.reset();
-  if (edNotice) edNotice.hidden = true;
+  window.Split?.reset();
   state.activeTab = null;
   let entries;
   try { entries = await invoke('list_dir', { path: wsRoot }); }
@@ -736,17 +688,16 @@ async function fileRename(pathOverride) {
       await invoke('rename_entry', { path, newName });
       const parent = dirName(path);
       const dest = joinPath(parent, newName);
-      // re-key tabs synchronously: the engine finds tabs through dataset.tab
-      $$('.tab').map((t) => t.dataset.tab)
+      // re-key synchronously: Engine.rekey once per file, then the tab in every group that holds it
+      window.Split.tabIds()
         .filter((id) => id === path || id.startsWith(`${path}/`))
         .forEach((id) => {
           const nid = remapPath(id, path, dest);
           window.Engine?.rekey(id, nid);
-          retabDom(id, nid);
+          window.Split.rekey(id, nid);
         });
       if (state.selPath) state.selPath = remapPath(state.selPath, path, dest);
-      if (state.activeTab) state.activeTab = remapPath(state.activeTab, path, dest);
-      if (state.activeTab) renderCrumbs(crumbsFor(state.activeTab));
+      state.activeTab = window.Split.activeId();
       apply();
       scheduleSessionSave();
       invalidate(path);
@@ -798,8 +749,7 @@ async function fileDelete() {
       // success or not, the tree must match the disk again
       if (deleted) {
         window.Engine?.closeUnder(t.path);
-        $$('.tab').filter((tab) => tab.dataset.tab === t.path || tab.dataset.tab.startsWith(`${t.path}/`))
-          .forEach(closeTabForce);
+        window.Split?.closeUnder(t.path);   // every group; emptied groups collapse, never leaves the editor screen
         invalidate(t.path);
         if (state.selPath === t.path || state.selPath?.startsWith(`${t.path}/`)) state.selPath = null;
       }
@@ -1040,6 +990,21 @@ const COMMANDS = [
   { g: 'Edit', icon: 'i-search', t: 'Find in File', d: 'Search the active file; F3 / Shift+F3 step through matches', k: 'find', act: 'findInFile' },
   { g: 'Edit', icon: 'i-search', t: 'Replace in File', d: 'Find and replace in the active file', k: 'replace', act: 'replaceInFile' },
   { g: 'Edit', icon: 'i-file', t: 'Select Line', d: 'Select the current line; repeat to extend', k: 'selLine', act: 'selectLine' },
+  { g: 'Editor Groups', icon: 'i-file', t: 'Split Editor Right', d: 'Open the active file in a new group on the right', k: 'splitRight', act: 'splitRight' },
+  { g: 'Editor Groups', icon: 'i-file', t: 'Split Editor Down', d: 'Open the active file in a new group below', act: 'splitDown' },
+  { g: 'Editor Groups', icon: 'i-x', t: 'Close Editor Group', d: 'Merge the tabs into the neighbouring group', act: 'closeGroup' },
+  { g: 'Editor Groups', icon: 'i-file', t: 'Focus Next Group', d: 'Move focus to the next editor group', k: 'focusNext', act: 'focusNextGroup' },
+  { g: 'Editor Groups', icon: 'i-file', t: 'Focus Previous Group', d: 'Move focus to the previous editor group', k: 'focusPrev', act: 'focusPrevGroup' },
+  { g: 'Editor Groups', icon: 'i-file', t: 'Focus Group 1', d: 'Jump to the first editor group', k: 'focusG1', act: 'focusGroup1' },
+  { g: 'Editor Groups', icon: 'i-file', t: 'Focus Group 2', d: 'Jump to the second editor group', k: 'focusG2', act: 'focusGroup2' },
+  { g: 'Editor Groups', icon: 'i-file', t: 'Focus Group 3', d: 'Jump to the third editor group', k: 'focusG3', act: 'focusGroup3' },
+  { g: 'Editor Groups', icon: 'i-file', t: 'Focus Group 4', d: 'Jump to the fourth editor group', k: 'focusG4', act: 'focusGroup4' },
+  { g: 'Editor Groups', icon: 'i-file', t: 'Move Tab to Next Group', d: 'Send the active tab to the next group', k: 'moveTab', act: 'moveTabNext' },
+  { g: 'Editor Groups', icon: 'i-zap', t: 'Toggle Maximize Group', d: 'Show only the active group', act: 'toggleMaximize' },
+  { g: 'Editor Groups', icon: 'i-reset', t: 'Equalize Group Sizes', d: 'Give every group the same share', act: 'equalizeGroups' },
+  { g: 'Editor Groups', icon: 'i-reset', t: 'Toggle Layout Orientation', d: 'Switch between side by side and stacked', act: 'toggleOrientation' },
+  { g: 'Editor Groups', icon: 'i-plus', t: 'Increase Group Size', d: 'Grow the active group by 64 px', act: 'growGroup' },
+  { g: 'Editor Groups', icon: 'i-minus', t: 'Decrease Group Size', d: 'Shrink the active group by 64 px', act: 'shrinkGroup' },
   { g: 'View', icon: 'i-command', t: 'Command Palette', d: 'Run any command', k: 'paletteSP', act: 'noop' },
   { g: 'View', icon: 'i-search', t: 'Quick Open…', d: 'Go to file', k: 'files', act: 'quickOpen' },
   { g: 'View', icon: 'i-files', t: 'Toggle Sidebar', d: 'Show or hide the file tree', k: 'sidebar', act: 'toggleSidebar' },
@@ -1169,7 +1134,7 @@ function renderPalette() {
     });
   } else if (!q) {
     const files = quickOpenFiles();
-    const openPaths = $$('.tab').map((t) => t.dataset.tab);
+    const openPaths = window.Split ? window.Split.tabIds() : [];
     const recents = files.filter((f) => isRecentFile(f, openPaths));
     const rest = files.filter((f) => !isRecentFile(f, openPaths));
     if (recents.length) {
@@ -1282,7 +1247,17 @@ const ACTIONS = {
   themeForest: () => setTheme('forest'),
   themeGraphite: () => setTheme('graphite'),
   themeDawn: () => setTheme('dawn'),
-  closeTab: () => $('.tab.active .tab-close')?.click(),
+  closeTab: () => closeTab(),
+  ...Object.fromEntries([
+    ['splitRight', 'splitRight'], ['splitDown', 'splitDown'], ['closeGroup', 'closeGroup'],
+    ['focusNextGroup', 'focusNext'], ['focusPrevGroup', 'focusPrev'], ['moveTabNext', 'moveTabNext'],
+    ['toggleMaximize', 'toggleMaximize'], ['equalizeGroups', 'equalize'], ['toggleOrientation', 'toggleOrientation'],
+    ['growGroup', 'grow'], ['shrinkGroup', 'shrink'],
+  ].map(([act, fn]) => [act, () => { if (state.screen !== 'editor') setScreen('editor'); window.Split?.[fn](); }])),
+  ...Object.fromEntries([1, 2, 3, 4].map((n) => [`focusGroup${n}`, () => {
+    if (state.screen !== 'editor') setScreen('editor');
+    window.Split?.focusGroup(n);
+  }])),
   zoomIn: () => stepZoom(1),
   zoomOut: () => stepZoom(-1),
   zoomReset: () => stepZoom(0),
@@ -1315,7 +1290,8 @@ const ACTIONS = {
     $('#fs-value').textContent = '13.5';
     html.style.setProperty('--fs-code', '13.5px');
     window.Engine?.reset();
-    activateTab('main-rs');
+    window.Split?.reset();
+    openMockTabs();
     apply();
   },
 };
@@ -1530,35 +1506,30 @@ function scheduleSessionSave() {
   if (!TAURI || !wsRoot) return;
   clearTimeout(sessionTimer);
   sessionTimer = setTimeout(() => {
-    const tabs = $$('.tab').map((t) => t.dataset.tab);
-    const idx = tabs.indexOf(state.activeTab);
-    invoke('save_session', {
-      root: wsRoot,
-      session: { version: 1, tabs, activeTab: idx < 0 ? 0 : idx },
-    }).catch(() => {});
+    // v2: groups + ratios + axis; `tabs`/`activeTab` still describe the active group for older builds
+    if (!window.Split) return;
+    invoke('save_session', { root: wsRoot, session: window.Split.toSession() }).catch(() => {});
   }, 500);
 }
 
-// reopen the persisted tabs (missing files are skipped)
+// reopen the persisted groups and tabs (missing files are skipped; old sessions load into one group)
 async function restoreSession(remap = (p) => p) {
   let session;
   try { session = await invoke('load_session', { root: wsRoot }); } catch { return; }
-  if (!session || !Array.isArray(session.tabs)) return;
-  const tabs = session.tabs.map((p) => (typeof p === 'string' ? remap(p) : p));
-  for (const p of tabs) {
-    if (typeof p !== 'string' || !p) continue;
+  if (!session || typeof session !== 'object' || !window.Split) return;
+  const desc = window.EditorGroups.fromSession(session);
+  desc.groups = desc.groups.map((g) => ({ ...g, tabs: g.tabs.map(remap) }));
+  const loaded = new Set();
+  for (const p of new Set(desc.groups.flatMap((g) => g.tabs))) {   // each file is read once, however many groups show it
     try {
       const text = await invoke('read_file', { path: p });
       const name = p.slice(p.lastIndexOf('/') + 1);
       window.Engine?.open(p, name, langFor(name), text);
-      ensureTab(p, name);
+      loaded.add(p);
     } catch { /* missing file — skip that tab */ }
   }
-  const activePath = tabs[session.activeTab];
-  const pick = (activePath && tabById(activePath)) ? activePath : $('.tab')?.dataset.tab;
-  if (pick) activateTab(pick);
+  window.Split.restore(desc, loaded);
 }
-
 // startup: mount the stored root, render the tree, restore tabs — or welcome
 async function bootTauri() {
   // first, before the welcome early-return: the terminal does not need a workspace
@@ -1610,8 +1581,7 @@ $$('.sw').forEach((s) => s.addEventListener('click', () => {
   const on = s.classList.toggle('on');
   s.setAttribute('aria-checked', on);
   if (s.id === 'sw-guides') app.classList.toggle('no-guides', !on);
-  if (s.id === 'sw-liga') $$('.code').forEach((c) =>
-    c.style.fontFeatureSettings = on ? '"calt" 1, "liga" 1' : '"calt" 0, "liga" 0');
+  if (s.id === 'sw-liga') app.classList.toggle('no-liga', !on);
 }));
 
 $$('#fs-dec, #fs-inc').forEach((b) => b.addEventListener('click', () => setFontSize(state.fs + (b.id === 'fs-inc' ? 0.5 : -0.5))));
@@ -1648,6 +1618,12 @@ window.addEventListener('keydown', (e) => {
   }
   if (mod && e.shiftKey && key === 'f') { e.preventDefault(); showView('search'); return; }
   if (mod && e.key === ',') { e.preventDefault(); setScreen('settings'); return; }
+  // editor groups (editor screen only). Ctrl+\ is SIGQUIT in a shell, so the terminal gate above never lets it through
+  if (state.screen === 'editor' && window.Split && !e.altKey) {
+    if (mod && e.code === 'Backslash') { e.preventDefault(); if (e.shiftKey) ACTIONS.moveTabNext(); else ACTIONS.splitRight(); return; }
+    if (mod && !e.shiftKey && /^Digit[1-4]$/.test(e.code)) { e.preventDefault(); window.Split.focusGroup(Number(e.code.slice(5))); return; }
+    if (!mod && e.key === 'F6') { e.preventDefault(); if (e.shiftKey) window.Split.focusPrev(); else window.Split.focusNext(); return; }
+  }
   // tree file ops on the selected item
   if (!mod && !e.altKey && !e.shiftKey && (e.key === 'F2' || e.key === 'Delete') && treeKeysOk()) {
     e.preventDefault();
@@ -1658,7 +1634,7 @@ window.addEventListener('keydown', (e) => {
   if (mod && e.shiftKey && key === 's') { e.preventDefault(); window.Engine?.saveAll(); return; }
   if (mod && key === 's') { e.preventDefault(); window.Engine?.save(); return; }
   if (mod && key === 'n') { e.preventDefault(); newUntitled(); return; }             // browser: in-memory buffer too
-  if (mod && key === 'w') { e.preventDefault(); closeTab($('.tab.active')); return; }
+  if (mod && key === 'w') { e.preventDefault(); closeTab(); return; }
   if (mod && key === 'o') { e.preventDefault(); if (TAURI) openFolder(); return; }   // browser: swallow only
 
   // hidden dev toggles: Alt+1…8 jump straight to each screen
@@ -1716,7 +1692,7 @@ function applyZoom(pct, hint) {
     html.style.zoom = String(zoomPct / 100);   // browser mock mode
   }
   try { localStorage.setItem(ZOOM_KEY, String(zoomPct)); } catch { /* private mode */ }
-  requestAnimationFrame(() => { window.Engine?.relayout(); window.TermPanel?.remeasure(); });
+  requestAnimationFrame(() => { window.Engine?.relayout(); window.TermPanel?.remeasure(); window.Split?.revealActive?.(); });
   if (hint) showZoomHint(`Zoom ${zoomPct}%`);
 }
 function stepZoom(dir) { closeGearMenu(false); applyZoom(nextZoom(zoomPct, dir), true); }
@@ -1734,7 +1710,7 @@ let wheelAt = 0;
 window.addEventListener('wheel', (e) => {
   if (!(e.ctrlKey || e.metaKey)) return;
   e.preventDefault();
-  if (!e.target.closest?.('#editor-surface') || !e.deltaY) return;
+  if (!e.target.closest?.('.ed-surface') || !e.deltaY) return;
   const now = performance.now();
   if (now - wheelAt < 50) return;
   wheelAt = now;
@@ -1901,22 +1877,6 @@ $$('[data-act="problems"]').forEach((b) => b.addEventListener('click', () => {
   apply();
 }));
 
-/* ---------------------------------------------------- editor notice bar */
-
-const edNotice = $('#ed-notice');
-
-window.addEventListener('engine:notice', (e) => {
-  if (!edNotice) return;
-  $('.ed-notice-text', edNotice).textContent = e.detail.text || '';
-  edNotice.dataset.kind = e.detail.kind === 'block' ? 'block' : 'warn';
-  edNotice.hidden = false;
-});
-
-$('.ed-notice-x', edNotice)?.addEventListener('click', () => {
-  edNotice.hidden = true;
-  window.Engine?.dismissNotice();   // stays hidden for this buffer session
-});
-
 /* ---------------------------------------------------- window controls */
 
 // frameless titlebar buttons: real window ops under Tauri, no-ops in browser
@@ -1947,23 +1907,32 @@ if (window.Engine) {
   Engine.onSel = ({ line, col }) => {
     $('#sb-pos span').textContent = `Ln ${line}, Col ${col}`;
   };
+  Engine.onDirty = (id) => window.Split?.markDirty(id);   // every tab of this file, in every group
   // untitled buffers under Tauri ask for a path first, then take the normal save path
   const engineSave = Engine.save.bind(Engine);
   Engine.save = async () => {
     const id = Engine.activeId;
     if (!TAURI || !id || !id.startsWith('untitled:')) return engineSave();
-    const name = tabById(id)?.querySelector('.tab-name')?.textContent || 'Untitled';
+    const name = window.Split?.tabName(id) || 'Untitled';
     const p = await invoke('save_file_dialog', { defaultName: name }).catch(() => null);
-    if (!p || tabById(p)) return;              // dialog cancelled, or that path is already open
+    if (!p || hasTab(p)) return;               // dialog cancelled, or that path is already open in some group
     rekeyTab(id, p);
     return engineSave();
   };
 }
 
+window.Split?.init({
+  crumbsFor, iconFor, onNotice: showNotice, onCloseRequest: closeTab, onLayout: scheduleSessionSave,
+  onChange: () => {
+    state.activeTab = window.Split.activeId();
+    apply();
+    restoreTreeMarks();
+    scheduleSessionSave();
+  },
+});
 if (TAURI) {
   // drop the mock chrome and boot against the real backend (or the welcome screen)
   $('.tree').innerHTML = '';
-  $('.tabbar').innerHTML = '';
   state.activeTab = null;
   sInput.value = '';
   $('#sr-summary').textContent = '0 results in 0 files';
@@ -1971,7 +1940,7 @@ if (TAURI) {
   bootTauri();
 } else {
   renderSearch();
-  activateTab('main-rs');
+  openMockTabs();
   apply();
 
   // bring the mock cursor row into view once layout settles

@@ -9,6 +9,16 @@ A minimal Tauri 2 code editor — the code is the hero, the chrome disappears.
 - Command palette for fast actions
 - Zen mode (chrome fades out, only the buffer remains)
 - Frameless window with a custom draggable titlebar
+- Split editor: up to 4 editor groups side by side (or stacked), each with its own tab bar, breadcrumb, caret and
+  scroll. The same file in two groups is one shared buffer (live mirror, one undo stack, one dirty flag).
+  `Ctrl+\` split right, `Ctrl+Shift+\` move the active tab to the next group, `Ctrl+1..4` focus group N,
+  `F6` / `Shift+F6` next / previous group. Drag a tab onto another tab bar, onto another group's body (center = move), or onto the
+  left/right/top/bottom part of a group's body to open a new group on that side (a translucent overlay previews the
+  zone; with 2+ groups only edges along the layout axis are offered). The tab strip scrolls with the mouse wheel. Drag the divider to resize (min 240 px), double-click it to equalize.
+  Palette (`Editor Groups`): Split Down, Close Group, Maximize, Equalize, Toggle Orientation, Increase / Decrease
+  Group Size. Layout is saved in `.tencode/session.json` (old sessions load into one group).
+  With a keyboard layout where `\` needs AltGr, use the palette entry "Split Editor Right".
+  In the terminal, only `Ctrl+1` and `F6` reach the app; `Ctrl+\` and `Ctrl+2/3/4` stay with the shell.
 - Line editing: toggle comment (`Ctrl+/`), duplicate (`Shift+Alt+Up/Down`), move (`Alt+Up/Down`),
   delete line (`Ctrl+Shift+K`), insert line below/above (`Ctrl+Enter` / `Ctrl+Shift+Enter`),
   select line (`Ctrl+L`)
@@ -25,13 +35,16 @@ A minimal Tauri 2 code editor — the code is the hero, the chrome disappears.
   shell owns all keys except `Ctrl+\``, `Ctrl+Shift+P`, `Alt+1..8`, zoom keys and `Ctrl+,`. Max 8 terminals. The browser
   mock mode keeps the old fake terminal.
 - Vendored libraries: `web/vendor/xterm/` (@xterm/xterm 5.5.0 + addon-fit 0.10.0, MIT, see `web/vendor/README.md`).
-  Dev tools outside the app: `tools/termtest.js` (helper tests) and `tools/contrast.js` (ANSI palette contrast, WCAG AA).
+  Dev tools outside the app: `tools/termtest.js` (helper tests), `tools/splittest.js` + `tools/synctest.js` (split editor logic) and `tools/contrast.js` (ANSI palette contrast, WCAG AA).
 
 ## Project layout
 
 - `web/index.html` — single-page shell and DOM scaffolding
 - `web/app.js` — state, keybindings, palette, panels and view wiring
-- `web/engine.js` — editor engine (vanilla, zero dependencies)
+- `web/engine.js` — editor engine (vanilla, zero dependencies): shared buffers + one editor view per group
+- `web/groups.js` — pure editor-group model (layout, tab moves, session schema); tested by `tools/splittest.js`
+- `web/viewsync.js` — pure helpers that keep several views of one buffer in sync; tested by `tools/synctest.js`
+- `web/split.js` — group DOM, tab bars, resizers, tab drag, focus (`window.Split`)
 - `web/layout.css` — app shell grid, view switching, resizers, scrollbars
 - `web/components.css` — widgets: titlebar, rail, tree, tabs, editor, palette
 - `web/tokens.css` — design tokens only; three themes via `[data-theme]`

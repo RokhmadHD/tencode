@@ -1,10 +1,12 @@
 /* ==========================================================================
    engine.js — TenCode editor engine (vanilla, zero dependencies).
 
-   Owns #editor-surface: real buffers, tokenization, caret, selection,
-   typing, auto-indent, auto-pairs, undo/redo, clipboard, bracket matching
-   and indent guides — rendered with the exact visual system of the mock
-   (.line / .ln / .lc, --syn-* token colors, --indent-guide guides).
+   Real buffers (shared per file path), tokenization, and one EditorView per
+   editor group (makeView): caret, selection, typing, auto-indent, auto-pairs,
+   undo/redo, clipboard, bracket matching, indent guides and find — rendered
+   with the visual system of the mock (.line / .ln / .lc, --syn-* token colors,
+   --indent-guide guides). Buffers hold content/undo/dirty; per-view state
+   (selection, scroll) lives in buf.vs[viewId]. split.js owns groups and tabs.
 
    Tauri wiring: Engine.open(id, name, lang, text) registers a real buffer
    (id = the file's absolute path, kept as buf.path); SAMPLES stays a
@@ -17,6 +19,7 @@
      Engine.rekey(oldId, newId)                 ← rename in the file tree (keeps buffer state)
      Engine.closeUnder(path) / saveMany(path)   ← delete / save-before-rename in the file tree
      Engine.reveal(line, col)                   ← search results / goto
+     Engine.createView / showIn / setActiveView ← split.js (one view per editor group)
 
    and the hidden textarea keeps receiving keyboard input as usual.
    ========================================================================== */
@@ -24,8 +27,8 @@
 (function () {
   'use strict';
 
-  const surface = document.getElementById('editor-surface');
-  if (!surface) return;
+  // the editor mounts into #groups (built by split.js); #editor-surface only in a legacy page
+  if (!document.getElementById('groups') && !document.getElementById('editor-surface')) return;
 
   const TAURI = window.__TAURI__ ?? null;
   const invoke = TAURI ? TAURI.core.invoke.bind(TAURI.core) : null;
@@ -39,10 +42,6 @@
   // expensive parts; past SOFT they are skipped, past HARD the buffer locks
   const SOFT_LINES = 2000;
   const HARD_LINES = 10000;
-
-  function notice(text, kind) {
-    window.dispatchEvent(new CustomEvent('engine:notice', { detail: { text, kind } }));
-  }
 
   /* ------------------------------------------------------------- samples */
   // Mock payloads — in Tauri these come from invoke('read_file') via Engine.open().
@@ -1031,9 +1030,9 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
 
   /* --------------------------------------------------------------- state */
 
-  const buffers = new Map();   // tabId → buffer
-  let activeId = null;
-  let active = null;
+  const buffers = new Map();   // tabId → buffer (shared by every view that shows it)
+  const views = new Map();     // viewId → view
+  let activeView = null;
 
   function makeBuffer(id, spec) {
     const buf = {
@@ -1042,15 +1041,16 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
       lang: spec.lang || 'plain',
       unit: spec.unit || 4,
       lines: spec.text.split('\n'),
-      sel: spec.caret
+      sel0: spec.caret
         ? { ax: spec.caret.x, ay: spec.caret.y, hx: spec.caret.x, hy: spec.caret.y }
-        : { ax: 0, ay: 0, hx: 0, hy: 0 },
+        : { ax: 0, ay: 0, hx: 0, hy: 0 },   // initial caret for views that open it fresh
       undo: [], redo: [],
       dirty: !!spec.dirty,
-      scrollTop: null,
-      lineEls: [],
       toks: [],
-      goalCol: null,
+      rev: 0, toksRev: -1,        // content revision / revision toks were computed for
+      vs: new Map(),              // viewId → { sel, goalCol, scrollTop, scrollLeft, noticeOff }
+      shown: 0,                   // views whose current buffer is this one
+      shadow: null, sigs: null, sigsRev: -1,   // only alive while shown > 1 (mirror sync)
       _coal: null, _coalAt: 0,
     };
     // big-file guard (see SOFT_LINES / HARD_LINES)
@@ -1064,6 +1064,133 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     return buf;
   }
 
+  // keep a selection inside the buffer
+  function clampSelObj(s, lines) {
+    s.ay = Math.min(Math.max(0, s.ay), lines.length - 1);
+    s.hy = Math.min(Math.max(0, s.hy), lines.length - 1);
+    s.ax = Math.min(Math.max(0, s.ax), lines[s.ay].length);
+    s.hx = Math.min(Math.max(0, s.hx), lines[s.hy].length);
+  }
+
+  // per (view, buffer) state; a view opened from another view starts at that view's caret/scroll
+  function viewState(buf, vid, from) {
+    let s = buf.vs.get(vid);
+    if (!s) {
+      const src = from ? buf.vs.get(from) : null;
+      s = {
+        sel: { ...(src ? src.sel : buf.sel0) }, goalCol: null,
+        scrollTop: src ? src.scrollTop : null, scrollLeft: src ? src.scrollLeft : null, noticeOff: false,
+      };
+      buf.vs.set(vid, s);
+    }
+    clampSelObj(s.sel, buf.lines);
+    return s;
+  }
+
+  // one rendered line (shared by renderAll and the mirror patch)
+  function buildLine(buf, y, prevLevel) {
+    const line = document.createElement('div');
+    line.className = 'line';
+    line.dataset.ln = y + 1;
+
+    const ln = document.createElement('span');
+    ln.className = 'ln';
+    ln.textContent = y + 1;
+
+    const lc = document.createElement('span');
+    lc.className = 'lc';
+    const ws = (buf.lines[y].match(/^[ \t]*/) || [''])[0].length;
+    const lvl = buf.lines[y].trim() ? Math.floor(ws / buf.unit) : prevLevel;
+    if (!buf.laggy) lc.classList.add('ind' + Math.min(lvl, 5));   // the per-line gradient is the cost
+
+    let x = 0;
+    for (const t of buf.toks[y]) {
+      const sp = document.createElement('span');
+      if (t.cls) sp.className = t.cls;
+      sp.textContent = t.text;
+      sp.dataset.x = x;
+      lc.appendChild(sp);
+      x += t.text.length;
+    }
+
+    line.append(ln, lc);
+    return { el: line, lvl };
+  }
+
+  // indent level the line before `y` leaves for blank lines
+  function levelBefore(buf, y) {
+    for (let i = y - 1; i >= 0; i--) {
+      const l = buf.lines[i];
+      if (l.trim()) return Math.floor((l.match(/^[ \t]*/) || [''])[0].length / buf.unit);
+    }
+    return 0;
+  }
+
+  // per-line signatures of what is rendered (computed once per revision, only for shared buffers)
+  function ensureSigs(buf) {
+    if (buf.sigs && buf.sigsRev === buf.rev && buf.sigs.length === buf.lines.length) return buf.sigs;
+    const out = new Array(buf.lines.length);
+    let prev = 0;
+    for (let y = 0; y < buf.lines.length; y++) {
+      const line = buf.lines[y];
+      const ws = (line.match(/^[ \t]*/) || [''])[0].length;
+      const lvl = line.trim() ? Math.floor(ws / buf.unit) : prev;
+      prev = lvl;
+      out[y] = ViewSync.lineSig(line, buf.toks[y], lvl, buf.laggy);
+    }
+    buf.sigs = out;
+    buf.sigsRev = buf.rev;
+    return out;
+  }
+
+  // an edit in `origin` changed a shared buffer: remap the other views' selections, repaint them once per frame
+  let syncRaf = 0, syncTimer = 0;
+  function flushSync() {
+    syncRaf = 0; syncTimer = 0;
+    for (const v of views.values()) v.flushSync();
+  }
+  function syncOthers(buf, origin) {
+    if (!buf.shadow) buf.shadow = buf.lines.slice();
+    const ch = ViewSync.diffRange(buf.shadow, buf.lines);
+    buf.shadow = buf.lines.slice();
+    for (const v of views.values()) {
+      if (v === origin || v.buf !== buf) continue;
+      if (ch) v.remap(ch);
+      v.markStale();
+    }
+    if (buf.laggy) { clearTimeout(syncTimer); syncTimer = setTimeout(flushSync, 120); }
+    else if (!syncRaf) syncRaf = requestAnimationFrame(flushSync);
+  }
+
+  /* ============================================================== view ==
+     One editor view per group: its own DOM (surface, code, caret, selection,
+     hidden textarea), metrics, per-view state and find layer, over shared buffers. */
+  function makeView(id, host) {
+    const ac = new AbortController();
+    const on = (target, type, fn, opts) => target.addEventListener(type, fn, { ...opts, signal: ac.signal });
+
+    const surface = document.createElement('div');
+    surface.className = 'ed-surface';
+    const noticeEl = document.createElement('div');
+    noticeEl.className = 'ed-notice';
+    noticeEl.hidden = true;
+    const noticeText = document.createElement('span');
+    noticeText.className = 'ed-notice-text';
+    const noticeX = document.createElement('button');
+    noticeX.className = 'ed-notice-x';
+    noticeX.setAttribute('aria-label', 'Dismiss notice');
+    noticeX.textContent = '×';
+    noticeEl.append(noticeText, noticeX);
+    const findLayer = document.createElement('div');
+    findLayer.className = 'find-layer';
+
+    let active = null;           // buffer shown in this view
+    let st = null;               // this view's state for `active`
+    let lineEls = [];
+    let sigs = null;             // signatures of the rendered lines (shared buffers only)
+    let stale = false;
+    let view = null;
+
   /* ----------------------------------------------------------------- dom */
 
   const codeEl = document.createElement('div');
@@ -1072,18 +1199,20 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
   selLayer.className = 'sel-layer';
   const caretEl = document.createElement('div');
   caretEl.className = 'ed-caret';
+  if (activeView) caretEl.classList.add('off');   // only the focused group blinks
   const probe = document.createElement('span');
   probe.className = 'metric-probe';
   probe.setAttribute('aria-hidden', 'true');
 
   const ta = document.createElement('textarea');
   ta.className = 'ed-input';
-  ta.setAttribute('aria-label', 'Editor');
+  ta.setAttribute('aria-label', 'Editor ' + id);
   ta.setAttribute('autocapitalize', 'off');
   ta.setAttribute('autocomplete', 'off');
   ta.setAttribute('spellcheck', 'false');
 
-  surface.append(codeEl, ta, probe);
+  surface.append(noticeEl, codeEl, ta, probe);
+  host.appendChild(surface);
 
   /* ------------------------------------------------------------- metrics */
 
@@ -1104,8 +1233,8 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
 
   function renderAll() {
     const buf = active;
-    buf.toks = tokenize(buf.lang, buf.lines);
-    buf.lineEls = [];
+    if (buf.toksRev !== buf.rev) { buf.toks = tokenize(buf.lang, buf.lines); buf.toksRev = buf.rev; }
+    lineEls = [];
 
     const frag = document.createDocumentFragment();
     frag.appendChild(findLayer);
@@ -1113,38 +1242,15 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
 
     let prevLevel = 0;
     for (let y = 0; y < buf.lines.length; y++) {
-      const line = document.createElement('div');
-      line.className = 'line';
-      line.dataset.ln = y + 1;
-
-      const ln = document.createElement('span');
-      ln.className = 'ln';
-      ln.textContent = y + 1;
-
-      const lc = document.createElement('span');
-      lc.className = 'lc';
-      const ws = (buf.lines[y].match(/^[ \t]*/) || [''])[0].length;
-      const lvl = buf.lines[y].trim() ? Math.floor(ws / buf.unit) : prevLevel;
-      if (!buf.laggy) lc.classList.add('ind' + Math.min(lvl, 5));   // the per-line gradient is the cost
-      prevLevel = lvl;
-
-      let x = 0;
-      for (const t of buf.toks[y]) {
-        const sp = document.createElement('span');
-        if (t.cls) sp.className = t.cls;
-        sp.textContent = t.text;
-        sp.dataset.x = x;
-        lc.appendChild(sp);
-        x += t.text.length;
-      }
-
-      line.append(ln, lc);
-      frag.appendChild(line);
-      buf.lineEls.push(line);
+      const b = buildLine(buf, y, prevLevel);
+      prevLevel = b.lvl;
+      frag.appendChild(b.el);
+      lineEls.push(b.el);
     }
 
     frag.appendChild(caretEl);
     codeEl.replaceChildren(frag);
+    sigs = buf.shown > 1 ? ensureSigs(buf) : null;   // only shared buffers pay for signatures
     measure();
     findOnRender();
   }
@@ -1153,19 +1259,19 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
 
   let brkEls = [];
 
-  function head() { return { x: active.sel.hx, y: active.sel.hy }; }
+  function head() { return { x: st.sel.hx, y: st.sel.hy }; }
 
   // [x0, y0, x1, y1] in document order
   function ord() {
-    const s = active.sel;
+    const s = st.sel;
     const aBefore = s.ay < s.hy || (s.ay === s.hy && s.ax <= s.hx);
     return aBefore ? [s.ax, s.ay, s.hx, s.hy] : [s.hx, s.hy, s.ax, s.ay];
   }
 
   function paintCur() {
     const buf = active;
-    buf.lineEls.forEach((l) => l.classList.remove('cur'));
-    buf.lineEls[buf.sel.hy]?.classList.add('cur');
+    lineEls.forEach((l) => l.classList.remove('cur'));
+    lineEls[st.sel.hy]?.classList.add('cur');
   }
 
   function paintCaret() {
@@ -1197,7 +1303,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
   }
 
   function tokElAt(buf, y, x) {
-    const lc = buf.lineEls[y]?.querySelector('.lc');
+    const lc = lineEls[y]?.querySelector('.lc');
     if (!lc) return null;
     for (const sp of lc.children) {
       const sx = Number(sp.dataset.x);
@@ -1251,16 +1357,16 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     paintSel();
     paintBrk();
     findOnPaint();
-    if (Engine.onSel) Engine.onSel({ line: active.sel.hy + 1, col: active.sel.hx + 1 });
+    if (view === activeView && Engine.onSel) Engine.onSel({ line: st.sel.hy + 1, col: st.sel.hx + 1 });   // status bar follows the focused group only
     if (scroll) ensureVisible();
   }
 
   function ensureVisible() {
-    const st = surface.scrollTop, sl = surface.scrollLeft;
+    const sTop = surface.scrollTop, sl = surface.scrollLeft;
     const vh = surface.clientHeight, vw = surface.clientWidth;
     const yTop = padTop + head().y * lh;
-    if (yTop < st) surface.scrollTop = Math.max(0, yTop - padTop);
-    else if (yTop + lh > st + vh) surface.scrollTop = yTop + lh - vh;
+    if (yTop < sTop) surface.scrollTop = Math.max(0, yTop - padTop);
+    else if (yTop + lh > sTop + vh) surface.scrollTop = yTop + lh - vh;
     const xL = contentX + head().x * cw;
     if (xL < sl + contentX) surface.scrollLeft = Math.max(0, xL - contentX - 8);
     else if (xL + cw * 2 > sl + vw) surface.scrollLeft = xL + cw * 2 - vw + 24;
@@ -1268,10 +1374,11 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
 
   /* ---------------------------------------------------------------- edit */
 
-  function snapshot(buf) { return { lines: buf.lines.slice(), sel: { ...buf.sel } }; }
+  function snapshot(buf) { return { lines: buf.lines.slice(), sel: { ...st.sel } }; }
 
   function pushUndo(coalesceKey) {
     const buf = active;
+    if (coalesceKey) coalesceKey = id + ':' + coalesceKey;   // two views typing alternately never merge
     const now = Date.now();
     if (coalesceKey && buf._coal === coalesceKey && now - buf._coalAt < 700) { buf._coalAt = now; return; }
     buf.undo.push(snapshot(buf));
@@ -1283,17 +1390,15 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
 
   function afterEdit() {
     const buf = active;
+    buf.rev++;
     if (!buf.dirty) {
       buf.dirty = true;
-      tabEl(buf.id)?.classList.add('modified');
+      Engine.onDirty?.(buf.id, true);
     }
     renderAll();
     paintAll();
+    if (buf.shown > 1) syncOthers(buf, view);   // other views of this buffer: patch the changed lines
   }
-
-  const $ = (s) => document.querySelector(s);
-  // tab ids are arbitrary paths — never splice them into a selector
-  const tabEl = (id) => [...document.querySelectorAll('.tab')].find((t) => t.dataset.tab === id);
 
   function selText() {
     const buf = active;
@@ -1304,10 +1409,10 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     return [buf.lines[y0].slice(x0), ...mid, buf.lines[y1].slice(0, x1)].join('\n');
   }
 
-  function collapse(x, y) { active.sel = { ax: x, ay: y, hx: x, hy: y }; active.goalCol = null; }
+  function collapse(x, y) { st.sel = { ax: x, ay: y, hx: x, hy: y }; st.goalCol = null; }
 
   function clampSel() {
-    const s = active.sel;
+    const s = st.sel;
     s.ay = Math.min(Math.max(0, s.ay), active.lines.length - 1);
     s.hy = Math.min(Math.max(0, s.hy), active.lines.length - 1);
     s.ax = Math.min(Math.max(0, s.ax), active.lines[s.ay].length);
@@ -1365,7 +1470,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
       const [ox0, oy0, ox1, oy1] = ord();
       const t = selText();
       insertText(ch + t + closer);
-      active.sel = { ax: ox0 + 1, ay: oy0, hx: ox1 + 1, hy: oy1 };
+      st.sel = { ax: ox0 + 1, ay: oy0, hx: ox1 + 1, hy: oy1 };
       clampSel();
       paintAll();
       return;
@@ -1487,7 +1592,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     }
     if (y0 === y1) { collapse(Math.max(0, x1 + dHead), y0); }
     else {
-      active.sel = {
+      st.sel = {
         ax: Math.max(0, x0 + (y0 === 0 ? dHead : 0)), ay: y0,
         hx: Math.max(0, x1 + (dedent ? -buf.unit : buf.unit)), hy: y1,
       };
@@ -1545,11 +1650,11 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
         pos[y] = m; delta[y] = pre.length;
       }
     }
-    const s = buf.sel;
+    const s = st.sel;
     const adj = (x, y) => (y in pos && x >= pos[y] ? Math.max(pos[y], x + delta[y]) : x);
     s.ax = adj(s.ax, s.ay);
     s.hx = adj(s.hx, s.hy);
-    buf.goalCol = null;
+    st.goalCol = null;
     clampSel();
     afterEdit();
   }
@@ -1561,11 +1666,11 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     pushUndo();
     if (dir > 0) {
       buf.lines.splice(y1 + 1, 0, ...block);
-      buf.sel.ay += block.length; buf.sel.hy += block.length;   // selection follows the lower copy
+      st.sel.ay += block.length; st.sel.hy += block.length;   // selection follows the lower copy
     } else {
       buf.lines.splice(y0, 0, ...block);                        // selection stays on the upper copy
     }
-    buf.goalCol = null;
+    st.goalCol = null;
     afterEdit();
   }
 
@@ -1581,14 +1686,14 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
       const [moved] = buf.lines.splice(y1 + 1, 1);
       buf.lines.splice(y0, 0, moved);
     }
-    buf.sel.ay += dir; buf.sel.hy += dir;
+    st.sel.ay += dir; st.sel.hy += dir;
     afterEdit();
   }
 
   function deleteLines() {
     const buf = active;
     const [y0, y1] = lineRange();
-    const x = buf.sel.hx;
+    const x = st.sel.hx;
     pushUndo();
     buf.lines.splice(y0, y1 - y0 + 1);
     if (!buf.lines.length) buf.lines.push('');
@@ -1599,7 +1704,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
 
   function insertLine(below) {
     const buf = active;
-    const y = buf.sel.hy;
+    const y = st.sel.hy;
     const ind = indentOf(buf.lines[y]);
     pushUndo();
     const at = below ? y + 1 : y;
@@ -1621,8 +1726,8 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     } else {
       hy = last; hx = buf.lines[last].length;
     }
-    buf.sel = { ax: 0, ay, hx, hy };
-    buf.goalCol = null;
+    st.sel = { ax: 0, ay, hx, hy };
+    st.goalCol = null;
     paintAll();
   }
 
@@ -1669,8 +1774,8 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
 
   function moveH(d, extend = false) {
     const buf = active;
-    const s = buf.sel;
-    buf.goalCol = null;
+    const s = st.sel;
+    st.goalCol = null;
     if (!extend && (s.ax !== s.hx || s.ay !== s.hy)) { collapse(s.hx, s.hy); paintAll(); return; }
     let { x, y } = head();
     x += d;
@@ -1683,15 +1788,15 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
 
   function moveV(d, extend = false) {
     const buf = active;
-    const s = buf.sel;
+    const s = st.sel;
     const { x, y } = head();
-    if (buf.goalCol === null) buf.goalCol = x;
+    if (st.goalCol === null) st.goalCol = x;
     let ny = Math.min(Math.max(0, y + d), buf.lines.length - 1);
     if (extend) {
       s.hy = ny;
-      s.hx = Math.min(buf.goalCol, buf.lines[ny].length);
+      s.hx = Math.min(st.goalCol, buf.lines[ny].length);
     } else {
-      collapse(Math.min(buf.goalCol, buf.lines[ny].length), ny);
+      collapse(Math.min(st.goalCol, buf.lines[ny].length), ny);
     }
     clampSel();
     paintAll();
@@ -1703,7 +1808,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     const line = buf.lines[y];
     const first = (line.match(/^[ \t]*/) || [''])[0].length;
     const target = x === first ? 0 : first;
-    if (extend) { buf.sel.hx = target; buf.goalCol = target; } else collapse(target, y);
+    if (extend) { st.sel.hx = target; st.goalCol = target; } else collapse(target, y);
     paintAll();
   }
 
@@ -1711,7 +1816,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     const buf = active;
     const { y } = head();
     const target = buf.lines[y].length;
-    if (extend) { buf.sel.hx = target; buf.goalCol = target; } else collapse(target, y);
+    if (extend) { st.sel.hx = target; st.goalCol = target; } else collapse(target, y);
     paintAll();
   }
 
@@ -1723,7 +1828,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
       if (d > 0 && y < buf.lines.length - 1) { y++; x = wordBoundary(buf.lines[y], 0, 1); }
       else if (d < 0 && y > 0) { y--; x = wordBoundary(buf.lines[y], buf.lines[y].length, -1); }
     } else x = nx;
-    if (extend) { buf.sel.hx = x; buf.sel.hy = y; } else collapse(x, y);
+    if (extend) { st.sel.hx = x; st.sel.hy = y; } else collapse(x, y);
     clampSel();
     paintAll();
   }
@@ -1736,7 +1841,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
   function selectAll() {
     const buf = active;
     const last = buf.lines.length - 1;
-    buf.sel = { ax: 0, ay: 0, hx: buf.lines[last].length, hy: last };
+    st.sel = { ax: 0, ay: 0, hx: buf.lines[last].length, hy: last };
     paintAll();
   }
 
@@ -1753,7 +1858,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
       while (b < line.length && IS_WORD(line[b])) b++;
     }
     if (a === b) return;
-    buf.sel = { ax: a, ay: y, hx: b, hy: y };
+    st.sel = { ax: a, ay: y, hx: b, hy: y };
     paintAll();
   }
 
@@ -1763,7 +1868,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     if (!s) return;
     buf.redo.push(snapshot(buf));
     buf.lines = s.lines;
-    buf.sel = s.sel;
+    st.sel = s.sel;
     clampSel();
     afterEdit();
   }
@@ -1774,7 +1879,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     if (!s) return;
     buf.undo.push(snapshot(buf));
     buf.lines = s.lines;
-    buf.sel = s.sel;
+    st.sel = s.sel;
     clampSel();
     afterEdit();
   }
@@ -1793,8 +1898,8 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
   // manual multi-click tracking — PointerEvent.detail is 0 on pointerdown
   let lastClick = { t: 0, x: 0, y: 0, n: 0 };
 
-  codeEl.addEventListener('pointerdown', (e) => {
-    if (e.button !== 0) return;
+  on(codeEl, 'pointerdown', (e) => {
+    if (e.button !== 0 || !active) return;
     const now = performance.now();
     const same = now - lastClick.t < 400
       && Math.abs(e.clientX - lastClick.x) < 5
@@ -1804,7 +1909,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
 
     const p = posFromEvent(e);
     if (clicks >= 3) {
-      active.sel = { ax: 0, ay: p.y, hx: active.lines[p.y].length, hy: p.y };
+      st.sel = { ax: 0, ay: p.y, hx: active.lines[p.y].length, hy: p.y };
     } else if (clicks === 2) {
       selectWordAt(p.x, p.y);
     } else {
@@ -1815,24 +1920,31 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     e.preventDefault();
 
     const move = (ev) => {
+      if (!active) return;
       const q = posFromEvent(ev);
-      active.sel.hx = q.x; active.sel.hy = q.y;
-      active.goalCol = null;
+      st.sel.hx = q.x; st.sel.hy = q.y;
+      st.goalCol = null;
       paintAll();
     };
+    // pointerup, pointercancel and lostpointercapture all end the selection drag
     const up = () => {
       window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', up);
+      window.removeEventListener('lostpointercapture', up);
     };
-    window.addEventListener('pointermove', move);
-    window.addEventListener('pointerup', up, { once: true });
+    on(window, 'pointermove', move);
+    on(window, 'pointerup', up);
+    on(window, 'pointercancel', up);
+    on(window, 'lostpointercapture', up);
   });
 
-  ta.addEventListener('focus', () => caretEl.classList.remove('off'));
-  ta.addEventListener('blur', () => caretEl.classList.add('off'));
+  on(ta, 'focus', () => caretEl.classList.remove('off'));
+  on(ta, 'blur', () => caretEl.classList.add('off'));
 
   /* ------------------------------------------------------------- input */
 
-  ta.addEventListener('keydown', (e) => {
+  on(ta, 'keydown', (e) => {
     if (e.isComposing) return;
     if (surface.offsetParent === null) return;   // editor hidden (settings/welcome)
     const mod = e.ctrlKey || e.metaKey;
@@ -1887,13 +1999,13 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     if (handled) e.preventDefault();
   });
 
-  ta.addEventListener('copy', (e) => {
+  on(ta, 'copy', (e) => {
     const t = selText();
     if (!t) return;
     e.clipboardData.setData('text/plain', t);
     e.preventDefault();
   });
-  ta.addEventListener('cut', (e) => {
+  on(ta, 'cut', (e) => {
     const t = selText();
     if (!t) return;
     e.clipboardData.setData('text/plain', t);
@@ -1901,13 +2013,392 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     pushUndo();
     insertText('');
   });
-  ta.addEventListener('paste', (e) => {
+  on(ta, 'paste', (e) => {
     const t = e.clipboardData.getData('text/plain');
     if (!t) return;
     e.preventDefault();
     pushUndo();
     insertText(t.replace(/\r\n?/g, '\n'));
   });
+  // index of the match that is exactly the current selection, else -1
+  function fSelIdx() {
+    if (!active) return -1;
+    const [x0, y0, x1, y1] = ord();
+    if (y0 !== y1) return -1;
+    const i = fLower(y0, x0), m = F.matches[i];
+    return m && m.y === y0 && m.x === x0 && m.x + m.len === x1 ? i : -1;
+  }
+  function fDisplayIdx() {
+    const s = fSelIdx();
+    if (s >= 0) return s;
+    const [x0, y0] = ord();
+    const i = fLower(y0, x0);
+    return i < F.matches.length ? i : 0;
+  }
+  function fSetCount() {
+    if (F.view !== view) return;   // the shared counter belongs to the focused group's view
+    const n = F.matches.length;
+    let t = '', none = false;
+    if (F.error) { t = 'Invalid regex'; none = true; }
+    else if (F.q) {
+      if (!n) { t = 'No results'; none = true; }
+      else t = `${fDisplayIdx() + 1} of ${F.capped ? `${FIND_CAP}+` : n}`;
+    }
+    fIn.classList.toggle('invalid', !!F.error);
+    fIn.title = F.error || '';
+    fCount.textContent = t;
+    fCount.classList.toggle('none', none);
+  }
+  function fPaint() {
+    findLayer.replaceChildren();
+    if (!F.open || F.view !== view || !active || F.buf !== active || !F.matches.length) return;
+    const sTop = surface.scrollTop, vh = surface.clientHeight;
+    const y0 = Math.max(0, Math.floor((sTop - padTop) / lh) - 1);
+    const y1 = Math.ceil((sTop + vh - padTop) / lh) + 1;
+    const cur = fSelIdx();
+    const frag = document.createDocumentFragment();
+    for (let i = fLower(y0, 0); i < F.matches.length; i++) {
+      const m = F.matches[i];
+      if (m.y > y1) break;
+      const r = document.createElement('div');
+      r.className = i === cur ? 'find-rect cur' : 'find-rect';
+      r.style.left = `${contentX + m.x * cw}px`;
+      r.style.top = `${padTop + m.y * lh}px`;
+      r.style.width = `${Math.max(m.len * cw, 2)}px`;
+      r.style.height = `${lh}px`;
+      frag.appendChild(r);
+    }
+    findLayer.appendChild(frag);
+  }
+  function fButtons() {
+    if (F.view !== view) return;
+    const ro = !!active?.readOnly;
+    for (const b of fRepBtns) b.disabled = ro;
+    fRepl.disabled = ro;
+    fRepl.title = ro ? 'Read-only file' : '';
+  }
+  function fRecompute() {
+    clearTimeout(F.timer); F.timer = 0;
+    if (!F.open || !active || F.view !== view) return;
+    const r = fFind(active.lines, F.q, fOpts(), FIND_CAP);
+    F.matches = r.matches; F.capped = r.capped; F.error = r.error; F.buf = active;
+    fSetCount(); fPaint(); fButtons();
+  }
+  // edits only re-count after a short pause so typing is never blocked
+  function fSchedule() {
+    if (!F.open || F.view !== view) return;
+    clearTimeout(F.timer);
+    F.timer = setTimeout(fRecompute, 100);
+  }
+  function findOnRender() {   // end of renderAll
+    if (!F.open || F.view !== view) return;
+    if (F.buf !== active) { F.matches = []; F.buf = active; fRecompute(); } else fSchedule();
+  }
+  function findOnPaint() {    // end of paintAll: caret moved → current match / counter
+    if (!F.open || F.view !== view) return;
+    fSetCount(); fPaint();
+  }
+  on(surface, 'scroll', () => {
+    if (!F.open || F.view !== view || F.raf) return;
+    F.raf = requestAnimationFrame(() => { F.raf = 0; fPaint(); });
+  }, { passive: true });
+  function fReveal(m) {
+    const top = padTop + m.y * lh, sTop = surface.scrollTop, vh = surface.clientHeight;
+    if (top < sTop + 40 || top + lh > sTop + vh) surface.scrollTop = Math.max(0, top - vh / 2 + lh);
+    const xl = contentX + m.x * cw, xr = xl + m.len * cw;
+    const sl = surface.scrollLeft, vw = surface.clientWidth;
+    if (xl < sl + contentX) surface.scrollLeft = Math.max(0, xl - contentX - 8);
+    else if (xr > sl + vw) surface.scrollLeft = xr - vw + 40;
+    fPaint();
+  }
+  function fSelect(m) {
+    st.sel = { ax: m.x, ay: m.y, hx: m.x + m.len, hy: m.y };
+    st.goalCol = null;
+    F.anchor = { x: m.x, y: m.y };
+    paintAll(false);
+    fReveal(m);
+  }
+  function fStep(dir) {
+    if (!active) return;
+    if (F.buf !== active || F.timer) fRecompute();
+    const n = F.matches.length;
+    if (!n) return;
+    const s = fSelIdx();
+    const [x0, y0] = ord();
+    let i;
+    if (dir > 0) { i = s >= 0 ? (s + 1) % n : fLower(y0, x0); if (i >= n) i = 0; }
+    else { i = s >= 0 ? (s - 1 + n) % n : fLower(y0, x0) - 1; if (i < 0) i = n - 1; }
+    fSelect(F.matches[i]);
+  }
+  // query / option change: recount, then jump to the first match from the anchor
+  function fIncremental() {
+    fRecompute();
+    if (!F.matches.length) return;
+    let i = fLower(F.anchor.y, F.anchor.x);
+    if (i >= F.matches.length) i = 0;
+    fSelect(F.matches[i]);
+  }
+  function fReplaceOne() {
+    if (!active || active.readOnly) return;
+    fRecompute();
+    if (!F.matches.length) return;
+    const s = fSelIdx();
+    if (s < 0) { fStep(1); return; }
+    const m = F.matches[s];
+    const b = fBuild(F.q, fOpts());
+    if (b.error) return;
+    const line = active.lines[m.y];
+    let rep = fRepl.value;
+    if (F.regex) {
+      for (const mm of fIter(b.re, line, F.word)) {
+        if (mm.index === m.x) { rep = fExpand(rep, mm, line); break; }
+      }
+    }
+    pushUndo();
+    insertText(rep);
+    if (m.len === 0) {   // step past an empty match so the next one is a different position
+      const sl = st.sel, ll = active.lines[sl.hy].length;
+      if (sl.hx < ll) collapse(sl.hx + 1, sl.hy);
+      else if (sl.hy + 1 < active.lines.length) collapse(0, sl.hy + 1);
+    }
+    paintAll(false);
+    fRecompute();
+    fStep(1);
+  }
+  function fReplaceAll() {
+    if (!active || active.readOnly || !F.q) return;
+    const r = fReplaceLines(active.lines, F.q, fOpts(), fRepl.value);
+    if (r.error || !r.count) return;
+    pushUndo();                 // one snapshot → the whole replace is one undo step
+    active.lines = r.lines;
+    collapse(st.sel.hx, st.sel.hy);
+    clampSel();
+    afterEdit();
+    fRecompute();
+  }
+  function fSeed(wasOpen) {
+    const [x0, y0, x1, y1] = ord();
+    let seed = '';
+    if (y0 === y1 && x1 > x0) seed = active.lines[y0].slice(x0, x1);
+    else if (!wasOpen) {
+      const { x, y } = head(), line = active.lines[y];
+      let a = x, b = x;
+      while (a > 0 && IS_WORD(line[a - 1])) a--;
+      while (b < line.length && IS_WORD(line[b])) b++;
+      seed = line.slice(a, b);
+    }
+    if (seed) { F.q = F.regex ? fEscape(seed) : seed; fIn.value = F.q; }
+    F.anchor = { x: x0, y: y0 };
+  }
+  function fOpen(rep) {
+    if (!active || !fwEl || surface.offsetParent === null) return;
+    const wasOpen = F.open;
+    if (F.view && F.view !== view) { F.view.find.clearLayer(); clearTimeout(F.timer); F.timer = 0; }
+    F.view = view;                                     // the widget follows the view it searches
+    if (fwEl.parentNode !== host) host.appendChild(fwEl);
+    F.open = true;
+    fwEl.classList.add('open');
+    if (rep) fSetReplace(true);
+    fSeed(wasOpen);
+    fRecompute();
+    const target = rep && F.q ? fRepl : fIn;
+    target.focus();
+    target.select();
+  }
+  function fClose() {
+    if (!F.open) return;
+    F.open = false;
+    clearTimeout(F.timer); F.timer = 0;
+    fwEl.classList.remove('open');
+    findLayer.replaceChildren();
+    F.matches = [];
+    focus();
+  }
+  // shortcuts while the editor textarea has focus; true = consumed
+  function findKey(e) {
+    if (!fwEl) return false;
+    const mod = e.ctrlKey || e.metaKey, k = e.key;
+    if (mod && !e.altKey && !e.shiftKey && (k === 'f' || k === 'F')) { fOpen(false); return true; }
+    if (mod && !e.altKey && !e.shiftKey && (k === 'h' || k === 'H')) { fOpen(true); return true; }
+    if (!mod && !e.altKey && k === 'F3') { if (F.open) fStep(e.shiftKey ? -1 : 1); else fOpen(false); return true; }
+    if (!F.open) return false;
+    if (k === 'Escape') { fClose(); return true; }
+    return fAltToggle(e);
+  }
+
+  /* ------------------------------------------------------- view services */
+
+  function paintStatus() {
+    if (active && st && Engine.onSel) Engine.onSel({ line: st.sel.hy + 1, col: st.sel.hx + 1 });
+  }
+
+  function showNoticeBar() {
+    const n = active && active.notice;
+    if (n && st && !st.noticeOff) {
+      noticeText.textContent = n.text || '';
+      noticeEl.dataset.kind = n.kind === 'block' ? 'block' : 'warn';
+      noticeEl.hidden = false;
+    } else noticeEl.hidden = true;
+  }
+  on(noticeX, 'click', () => {
+    if (st) st.noticeOff = true;
+    noticeEl.hidden = true;
+  });
+
+  // stop showing the current buffer (switch / clear / destroy)
+  function unshow() {
+    if (!active) return;
+    st.scrollTop = surface.scrollTop;
+    st.scrollLeft = surface.scrollLeft;
+    active.shown = Math.max(0, active.shown - 1);
+    if (active.shown < 2) { active.shadow = null; active.sigs = null; active.sigsRev = -1; }
+    active = null; st = null;
+  }
+
+  function show(bufId, opts = {}) {
+    const buf = buffers.get(bufId);
+    if (!buf) return false;
+    if (active !== buf) {
+      unshow();
+      active = buf;
+      active.shown++;
+      if (active.shown === 2) active.shadow = active.lines.slice();
+      st = viewState(buf, id, opts.from);
+    } else {
+      st.scrollTop = surface.scrollTop;
+      st.scrollLeft = surface.scrollLeft;
+    }
+    clampSel();
+    renderAll();
+    surface.scrollTop = st.scrollTop ?? surface.scrollTop;
+    if (st.scrollLeft != null) surface.scrollLeft = st.scrollLeft;
+    paintAll(false);
+    showNoticeBar();
+    return true;
+  }
+
+  function clear() {
+    unshow();
+    lineEls = [];
+    sigs = null;
+    stale = false;
+    brkEls = [];
+    codeEl.replaceChildren();
+    noticeEl.hidden = true;
+    surface.scrollTop = 0;
+    if (F.view === view) { findLayer.replaceChildren(); F.buf = null; F.matches = []; }
+  }
+
+  function focus() {
+    if (surface.offsetParent === null) return;
+    ta.focus({ preventScroll: true });
+  }
+
+  function relayout() { measure(); paintAll(false); }
+
+  on(surface, 'scroll', () => { if (st) { st.scrollTop = surface.scrollTop; st.scrollLeft = surface.scrollLeft; } }, { passive: true });
+  function restoreScroll() {
+    if (!st) return;
+    if (st.scrollTop != null && surface.scrollTop !== st.scrollTop) surface.scrollTop = st.scrollTop;
+    if (st.scrollLeft != null && surface.scrollLeft !== st.scrollLeft) surface.scrollLeft = st.scrollLeft;
+  }
+
+  function reveal(line, col = 0) {
+    if (!active) return;
+    const y = Math.min(Math.max(0, line - 1), active.lines.length - 1);
+    const x = Math.min(col, active.lines[y].length);
+    collapse(x, y);
+    paintAll();
+    surface.scrollTop = Math.max(0, padTop + y * lh - surface.clientHeight / 2 + lh);
+    focus();
+  }
+
+  // content changed through another view: repaint only the lines that differ
+  function markStale() { stale = true; }
+  function remap(ch) {
+    if (!active || !st) return;
+    st.sel = ViewSync.mapSel(st.sel, ch, active.lines);
+    st.goalCol = null;
+  }
+  function flushSync() {
+    if (!stale) return;
+    stale = false;
+    syncFromBuffer();
+  }
+  function syncFromBuffer() {
+    const buf = active;
+    if (!buf) return;
+    const next = buf.shown > 1 ? ensureSigs(buf) : null;
+    if (!next || !sigs || lineEls.length !== sigs.length) { renderAll(); paintAll(false); return; }
+    const ch = ViewSync.diffRange(sigs, next);
+    if (ch && Math.max(ch.prevEnd - ch.start, ch.nextEnd - ch.start) > 400) { renderAll(); paintAll(false); return; }
+    if (ch) {
+      let prevLevel = levelBefore(buf, ch.start);
+      const fresh = [];
+      for (let y = ch.start; y < ch.nextEnd; y++) {
+        const b = buildLine(buf, y, prevLevel);
+        prevLevel = b.lvl;
+        fresh.push(b.el);
+      }
+      const anchor = lineEls[ch.prevEnd] || caretEl;
+      for (let y = ch.start; y < ch.prevEnd; y++) lineEls[y].remove();
+      for (const el of fresh) codeEl.insertBefore(el, anchor);
+      lineEls.splice(ch.start, ch.prevEnd - ch.start, ...fresh);
+      if (ch.nextEnd !== ch.prevEnd) {
+        for (let y = ch.nextEnd; y < lineEls.length; y++) {
+          const el = lineEls[y];
+          el.dataset.ln = y + 1;
+          el.firstChild.textContent = y + 1;
+        }
+      }
+      sigs = next;
+    }
+    paintAll(false);
+    if (F.view === view) fSchedule();
+  }
+
+  // language / name changed (rekey): rebuild this view's DOM from the buffer
+  function refresh() {
+    if (!active) return;
+    renderAll();
+    paintAll(false);
+  }
+
+  function destroy() {
+    if (fwEl && fwEl.parentNode && host.contains(fwEl)) (document.getElementById('app') || document.body).appendChild(fwEl);
+    ac.abort();                                  // every listener of this view
+    if (F.view === view) {
+      clearTimeout(F.timer); F.timer = 0;
+      if (F.raf) cancelAnimationFrame(F.raf);
+      F.raf = 0; F.view = null; F.buf = null; F.matches = [];
+    }
+    unshow();
+    for (const b of buffers.values()) b.vs.delete(id);
+    lineEls.length = 0;
+    sigs = null;
+    brkEls = [];
+    codeEl.replaceChildren();
+    surface.replaceChildren();
+    surface.remove();
+  }
+
+  view = {
+    id, host, surface, ta,
+    get buf() { return active; },
+    get state() { return st; },
+    show, clear, focus, relayout, restoreScroll, run: runLineCmd, reveal, refresh, paintStatus,
+    markStale, remap, flushSync, syncFromBuffer, destroy,
+    find: {
+      open: fOpen, close: fClose, step: fStep, incremental: fIncremental,
+      replaceOne: fReplaceOne, replaceAll: fReplaceAll, recompute: fRecompute,
+      clearLayer: () => findLayer.replaceChildren(),
+    },
+  };
+  measure();
+  return view;
+  }   // makeView
+
+  /* ============================================================== find (shared) == */
 
   /* ================================================================ find ==
      In-file Find / Replace. Search runs per line (no multi-line matches).
@@ -2000,10 +2491,8 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
   const F = {
     open: false, rep: false, q: '', cs: false, word: false, regex: false,
     matches: [], capped: false, error: null, buf: null,
-    timer: 0, raf: 0, anchor: { x: 0, y: 0 },
+    timer: 0, raf: 0, anchor: { x: 0, y: 0 }, view: null,
   };
-  const findLayer = document.createElement('div');
-  findLayer.className = 'find-layer';
   const fwEl = document.getElementById('find-widget');
   const fIn = document.getElementById('fw-find');
   const fRepl = document.getElementById('fw-repl');
@@ -2020,160 +2509,6 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     }
     return lo;
   }
-  // index of the match that is exactly the current selection, else -1
-  function fSelIdx() {
-    if (!active) return -1;
-    const [x0, y0, x1, y1] = ord();
-    if (y0 !== y1) return -1;
-    const i = fLower(y0, x0), m = F.matches[i];
-    return m && m.y === y0 && m.x === x0 && m.x + m.len === x1 ? i : -1;
-  }
-  function fDisplayIdx() {
-    const s = fSelIdx();
-    if (s >= 0) return s;
-    const [x0, y0] = ord();
-    const i = fLower(y0, x0);
-    return i < F.matches.length ? i : 0;
-  }
-  function fSetCount() {
-    const n = F.matches.length;
-    let t = '', none = false;
-    if (F.error) { t = 'Invalid regex'; none = true; }
-    else if (F.q) {
-      if (!n) { t = 'No results'; none = true; }
-      else t = `${fDisplayIdx() + 1} of ${F.capped ? `${FIND_CAP}+` : n}`;
-    }
-    fIn.classList.toggle('invalid', !!F.error);
-    fIn.title = F.error || '';
-    fCount.textContent = t;
-    fCount.classList.toggle('none', none);
-  }
-  function fPaint() {
-    findLayer.replaceChildren();
-    if (!F.open || !active || F.buf !== active || !F.matches.length) return;
-    const st = surface.scrollTop, vh = surface.clientHeight;
-    const y0 = Math.max(0, Math.floor((st - padTop) / lh) - 1);
-    const y1 = Math.ceil((st + vh - padTop) / lh) + 1;
-    const cur = fSelIdx();
-    const frag = document.createDocumentFragment();
-    for (let i = fLower(y0, 0); i < F.matches.length; i++) {
-      const m = F.matches[i];
-      if (m.y > y1) break;
-      const r = document.createElement('div');
-      r.className = i === cur ? 'find-rect cur' : 'find-rect';
-      r.style.left = `${contentX + m.x * cw}px`;
-      r.style.top = `${padTop + m.y * lh}px`;
-      r.style.width = `${Math.max(m.len * cw, 2)}px`;
-      r.style.height = `${lh}px`;
-      frag.appendChild(r);
-    }
-    findLayer.appendChild(frag);
-  }
-  function fButtons() {
-    const ro = !!active?.readOnly;
-    for (const b of fRepBtns) b.disabled = ro;
-    fRepl.disabled = ro;
-    fRepl.title = ro ? 'Read-only file' : '';
-  }
-  function fRecompute() {
-    clearTimeout(F.timer); F.timer = 0;
-    if (!F.open || !active) return;
-    const r = fFind(active.lines, F.q, fOpts(), FIND_CAP);
-    F.matches = r.matches; F.capped = r.capped; F.error = r.error; F.buf = active;
-    fSetCount(); fPaint(); fButtons();
-  }
-  // edits only re-count after a short pause so typing is never blocked
-  function fSchedule() {
-    if (!F.open) return;
-    clearTimeout(F.timer);
-    F.timer = setTimeout(fRecompute, 100);
-  }
-  function findOnRender() {   // end of renderAll
-    if (!F.open) return;
-    if (F.buf !== active) { F.matches = []; F.buf = active; fRecompute(); } else fSchedule();
-  }
-  function findOnPaint() {    // end of paintAll: caret moved → current match / counter
-    if (!F.open) return;
-    fSetCount(); fPaint();
-  }
-  surface.addEventListener('scroll', () => {
-    if (!F.open || F.raf) return;
-    F.raf = requestAnimationFrame(() => { F.raf = 0; fPaint(); });
-  }, { passive: true });
-  function fReveal(m) {
-    const top = padTop + m.y * lh, st = surface.scrollTop, vh = surface.clientHeight;
-    if (top < st + 40 || top + lh > st + vh) surface.scrollTop = Math.max(0, top - vh / 2 + lh);
-    const xl = contentX + m.x * cw, xr = xl + m.len * cw;
-    const sl = surface.scrollLeft, vw = surface.clientWidth;
-    if (xl < sl + contentX) surface.scrollLeft = Math.max(0, xl - contentX - 8);
-    else if (xr > sl + vw) surface.scrollLeft = xr - vw + 40;
-    fPaint();
-  }
-  function fSelect(m) {
-    active.sel = { ax: m.x, ay: m.y, hx: m.x + m.len, hy: m.y };
-    active.goalCol = null;
-    F.anchor = { x: m.x, y: m.y };
-    paintAll(false);
-    fReveal(m);
-  }
-  function fStep(dir) {
-    if (!active) return;
-    if (F.buf !== active || F.timer) fRecompute();
-    const n = F.matches.length;
-    if (!n) return;
-    const s = fSelIdx();
-    const [x0, y0] = ord();
-    let i;
-    if (dir > 0) { i = s >= 0 ? (s + 1) % n : fLower(y0, x0); if (i >= n) i = 0; }
-    else { i = s >= 0 ? (s - 1 + n) % n : fLower(y0, x0) - 1; if (i < 0) i = n - 1; }
-    fSelect(F.matches[i]);
-  }
-  // query / option change: recount, then jump to the first match from the anchor
-  function fIncremental() {
-    fRecompute();
-    if (!F.matches.length) return;
-    let i = fLower(F.anchor.y, F.anchor.x);
-    if (i >= F.matches.length) i = 0;
-    fSelect(F.matches[i]);
-  }
-  function fReplaceOne() {
-    if (!active || active.readOnly) return;
-    fRecompute();
-    if (!F.matches.length) return;
-    const s = fSelIdx();
-    if (s < 0) { fStep(1); return; }
-    const m = F.matches[s];
-    const b = fBuild(F.q, fOpts());
-    if (b.error) return;
-    const line = active.lines[m.y];
-    let rep = fRepl.value;
-    if (F.regex) {
-      for (const mm of fIter(b.re, line, F.word)) {
-        if (mm.index === m.x) { rep = fExpand(rep, mm, line); break; }
-      }
-    }
-    pushUndo();
-    insertText(rep);
-    if (m.len === 0) {   // step past an empty match so the next one is a different position
-      const sl = active.sel, ll = active.lines[sl.hy].length;
-      if (sl.hx < ll) collapse(sl.hx + 1, sl.hy);
-      else if (sl.hy + 1 < active.lines.length) collapse(0, sl.hy + 1);
-    }
-    paintAll(false);
-    fRecompute();
-    fStep(1);
-  }
-  function fReplaceAll() {
-    if (!active || active.readOnly || !F.q) return;
-    const r = fReplaceLines(active.lines, F.q, fOpts(), fRepl.value);
-    if (r.error || !r.count) return;
-    pushUndo();                 // one snapshot → the whole replace is one undo step
-    active.lines = r.lines;
-    collapse(active.sel.hx, active.sel.hy);
-    clampSel();
-    afterEdit();
-    fRecompute();
-  }
   function fSetReplace(v) {
     F.rep = v;
     fwEl.classList.toggle('replace', v);
@@ -2185,53 +2520,9 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     b.classList.toggle('on', v);
     b.setAttribute('aria-pressed', String(v));
   }
-  function fToggle(name) { fSetOpt(name, !F[name]); if (F.open) fIncremental(); }
-  function fSeed(wasOpen) {
-    const [x0, y0, x1, y1] = ord();
-    let seed = '';
-    if (y0 === y1 && x1 > x0) seed = active.lines[y0].slice(x0, x1);
-    else if (!wasOpen) {
-      const { x, y } = head(), line = active.lines[y];
-      let a = x, b = x;
-      while (a > 0 && IS_WORD(line[a - 1])) a--;
-      while (b < line.length && IS_WORD(line[b])) b++;
-      seed = line.slice(a, b);
-    }
-    if (seed) { F.q = F.regex ? fEscape(seed) : seed; fIn.value = F.q; }
-    F.anchor = { x: x0, y: y0 };
-  }
-  function fOpen(rep) {
-    if (!active || !fwEl || surface.offsetParent === null) return;
-    const wasOpen = F.open;
-    F.open = true;
-    fwEl.classList.add('open');
-    if (rep) fSetReplace(true);
-    fSeed(wasOpen);
-    fRecompute();
-    const target = rep && F.q ? fRepl : fIn;
-    target.focus();
-    target.select();
-  }
-  function fClose() {
-    if (!F.open) return;
-    F.open = false;
-    clearTimeout(F.timer); F.timer = 0;
-    fwEl.classList.remove('open');
-    findLayer.replaceChildren();
-    F.matches = [];
-    focus();
-  }
-  // shortcuts while the editor textarea has focus; true = consumed
-  function findKey(e) {
-    if (!fwEl) return false;
-    const mod = e.ctrlKey || e.metaKey, k = e.key;
-    if (mod && !e.altKey && !e.shiftKey && (k === 'f' || k === 'F')) { fOpen(false); return true; }
-    if (mod && !e.altKey && !e.shiftKey && (k === 'h' || k === 'H')) { fOpen(true); return true; }
-    if (!mod && !e.altKey && k === 'F3') { if (F.open) fStep(e.shiftKey ? -1 : 1); else fOpen(false); return true; }
-    if (!F.open) return false;
-    if (k === 'Escape') { fClose(); return true; }
-    return fAltToggle(e);
-  }
+  // the widget acts on the view it is attached to (F.view = the focused group's view)
+  const fv = () => F.view;
+  function fToggle(name) { fSetOpt(name, !F[name]); if (F.open) fv()?.find.incremental(); }
   function fAltToggle(e) {
     if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return false;
     const name = { KeyC: 'cs', KeyW: 'word', KeyR: 'regex' }[e.code];
@@ -2243,15 +2534,15 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
   function fwKey(e, isRepl) {
     const mod = e.ctrlKey || e.metaKey, k = e.key;
     const eat = () => { e.preventDefault(); e.stopPropagation(); };
-    if (k === 'Escape') { eat(); fClose(); return; }
+    if (k === 'Escape') { eat(); fv()?.find.close(); return; }
     if (k === 'Enter') {
       eat();
-      if (mod && e.altKey) fReplaceAll();
-      else if (isRepl) fReplaceOne();
-      else fStep(e.shiftKey ? -1 : 1);
+      if (mod && e.altKey) fv()?.find.replaceAll();
+      else if (isRepl) fv()?.find.replaceOne();
+      else fv()?.find.step(e.shiftKey ? -1 : 1);
       return;
     }
-    if (k === 'F3') { eat(); fStep(e.shiftKey ? -1 : 1); return; }
+    if (k === 'F3') { eat(); fv()?.find.step(e.shiftKey ? -1 : 1); return; }
     if (fAltToggle(e)) { eat(); return; }
     if (mod && !e.altKey && !e.shiftKey && (k === 'f' || k === 'F')) { eat(); fIn.focus(); fIn.select(); return; }
     if (mod && !e.altKey && !e.shiftKey && (k === 'h' || k === 'H')) { eat(); fSetReplace(true); fRepl.focus(); fRepl.select(); return; }
@@ -2259,57 +2550,38 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     if (mod && (k === 'z' || k === 'Z' || k === 'y' || k === 'Y')) e.stopPropagation();
   }
   if (fwEl) {
-    fIn.addEventListener('input', () => { F.q = fIn.value; fIncremental(); });
+    fIn.addEventListener('input', () => { F.q = fIn.value; fv()?.find.incremental(); });
     fIn.addEventListener('keydown', (e) => fwKey(e, false));
     fRepl.addEventListener('keydown', (e) => fwKey(e, true));
     // buttons never steal focus from the input
     fwEl.addEventListener('mousedown', (e) => { if (e.target.closest('button')) e.preventDefault(); });
     fwEl.querySelectorAll('[data-fw]').forEach((b) => b.addEventListener('click', () => fToggle(b.dataset.fw)));
-    document.getElementById('fw-next').addEventListener('click', () => fStep(1));
-    document.getElementById('fw-prev').addEventListener('click', () => fStep(-1));
-    document.getElementById('fw-close').addEventListener('click', fClose);
-    fRepBtns[0].addEventListener('click', fReplaceOne);
-    fRepBtns[1].addEventListener('click', fReplaceAll);
+    document.getElementById('fw-next').addEventListener('click', () => fv()?.find.step(1));
+    document.getElementById('fw-prev').addEventListener('click', () => fv()?.find.step(-1));
+    document.getElementById('fw-close').addEventListener('click', () => fv()?.find.close());
+    fRepBtns[0].addEventListener('click', () => fv()?.find.replaceOne());
+    fRepBtns[1].addEventListener('click', () => fv()?.find.replaceAll());
     fExpandBtn.addEventListener('click', () => { fSetReplace(!F.rep); (F.rep ? fRepl : fIn).focus(); });
   }
   const FindAPI = {
-    open: fOpen, close: fClose,
-    next: () => fStep(1), prev: () => fStep(-1),
+    open: (rep) => activeView?.find.open(rep), close: () => fv()?.find.close(),
+    next: () => fv()?.find.step(1), prev: () => fv()?.find.step(-1),
     get isOpen() { return F.open; },
   };
+
   /* ------------------------------------------------------------- engine */
 
-  function show(id) {
-    if (!buffers.has(id) && !SAMPLES[id]) return;
-    if (active) active.scrollTop = surface.scrollTop;
-    if (!buffers.has(id)) buffers.set(id, makeBuffer(id, SAMPLES[id]));
-    active = buffers.get(id);
-    activeId = id;
-    renderAll();
-    surface.scrollTop = active.scrollTop ?? surface.scrollTop;
-    paintAll(false);
-    if (active.notice) notice(active.notice.text, active.notice.kind);   // banner for this buffer session
-  }
-
-  function focus() {
-    if (surface.offsetParent === null) return;
-    ta.focus({ preventScroll: true });
-  }
-
-  // one save routine shared by save() and saveAll(); untitled buffers under
-  // Tauri have no real path yet — app.js routes the active one through Save As
-  // returns a promise (resolves once the write finished) so rename can await it
   function saveBuf(buf) {
     if (!buf || (TAURI && !buf.path)) return Promise.resolve();
     buf.dirty = false;
-    tabEl(buf.id)?.classList.remove('modified');
+    Engine.onDirty?.(buf.id, false);
     if (!TAURI) return Promise.resolve();
     return invoke('write_file', { path: buf.path, contents: buf.lines.join('\n') })
-      .catch((e) => { buf.dirty = true; tabEl(buf.id)?.classList.add('modified'); throw e; });
+      .catch((e) => { buf.dirty = true; Engine.onDirty?.(buf.id, true); throw e; });
   }
 
   // fire-and-forget callers: failure is already reflected by the restored dirty dot
-  function save() { return saveBuf(active).catch(() => {}); }
+  function save() { return saveBuf(activeView?.buf).catch(() => {}); }
 
   function saveAll() {
     const jobs = [];
@@ -2328,7 +2600,9 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     return Promise.all(jobs).then(() => {});
   }
 
-  // move a buffer to a new id/path (rename, Save As); keeps lines/sel/undo/dirty
+  const viewsShowing = (buf) => [...views.values()].filter((v) => v.buf === buf);
+
+  // move a buffer to a new id/path (rename, Save As); keeps lines/undo/dirty and every view's state
   function rekey(oldId, newId) {
     const buf = buffers.get(oldId);
     if (!buf || !newId || oldId === newId) return false;
@@ -2337,12 +2611,10 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     buf.name = newId.slice(newId.lastIndexOf('/') + 1);
     buf.lang = detectLang(newId);
     buf.unit = unitFor(buf.lang);
+    buf.toksRev = -1;                 // the language may have changed
+    buf.sigs = null; buf.sigsRev = -1;
     buffers.set(newId, buf);          // overwrites a stale buffer left by a closed tab
-    if (activeId === oldId) {
-      activeId = newId;
-      renderAll();
-      paintAll(false);
-    }
+    for (const v of viewsShowing(buf)) v.refresh();
     return true;
   }
 
@@ -2350,52 +2622,120 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
   function closeUnder(path) {
     const removed = [];
     for (const id of [...buffers.keys()]) {
-      if (id === path || id.startsWith(`${path}/`)) { buffers.delete(id); removed.push(id); }
+      if (id === path || id.startsWith(`${path}/`)) {
+        const buf = buffers.get(id);
+        for (const v of viewsShowing(buf)) v.clear();
+        buffers.delete(id);
+        removed.push(id);
+      }
     }
-    if (activeId !== null && removed.includes(activeId)) { active = null; activeId = null; }
     return removed;
-  }
-
-  function reveal(line, col = 0) {
-    if (!active) return;
-    const y = Math.min(Math.max(0, line - 1), active.lines.length - 1);
-    const x = Math.min(col, active.lines[y].length);
-    collapse(x, y);
-    paintAll();
-    surface.scrollTop = Math.max(0, padTop + y * lh - surface.clientHeight / 2 + lh);
-    focus();
   }
 
   function reset() {
     buffers.clear();
-    active = null;
-    activeId = null;
-    surface.scrollTop = 0;
+    for (const v of views.values()) v.clear();
   }
 
-  function relayout() { measure(); paintAll(false); }
+  function relayout() { for (const v of views.values()) v.relayout(); }
+  function restoreScroll() { for (const v of views.values()) v.restoreScroll(); }
+
+  function createView(id, host) {
+    if (views.has(id) || !host) return false;
+    const v = makeView(id, host);
+    views.set(id, v);
+    if (!activeView) setActiveView(id);
+    return true;
+  }
+
+  function destroyView(id) {
+    const v = views.get(id);
+    if (!v) return false;
+    views.delete(id);
+    if (activeView === v) activeView = null;
+    v.destroy();
+    return true;
+  }
+
+  // buffer `bufId` into view `viewId`; opts.from = view to copy caret/scroll from
+  function showIn(viewId, bufId, opts = {}) {
+    const v = views.get(viewId);
+    if (!v) { console.warn('showIn: no view', viewId); return false; }
+    if (!buffers.has(bufId)) {
+      if (!SAMPLES[bufId]) { console.warn('showIn: no buffer', bufId); return false; }
+      buffers.set(bufId, makeBuffer(bufId, SAMPLES[bufId]));
+    }
+    return v.show(bufId, opts);
+  }
+
+  function clearView(viewId) { views.get(viewId)?.clear(); }
+
+  // the focused group: the find widget moves into it and follows
+  function setActiveView(id) {
+    const v = views.get(id);
+    if (!v) return false;
+    if (activeView === v) {
+      if (fwEl && fwEl.parentNode !== v.host) v.host.appendChild(fwEl);
+      return true;
+    }
+    activeView = v;
+    if (fwEl && fwEl.parentNode !== v.host) v.host.appendChild(fwEl);
+    if (F.open && F.view !== v) {
+      const old = F.view;
+      F.view = v;
+      clearTimeout(F.timer); F.timer = 0;
+      old?.find.clearLayer();
+      v.find.recompute();
+    }
+    v.paintStatus();
+    return true;
+  }
+
+  function closeIn(viewId, bufId) { buffers.get(bufId)?.vs.delete(viewId); }
+
+  // forget a buffer nobody holds a tab for; refused while a view still shows it
+  function release(id) {
+    const buf = buffers.get(id);
+    if (!buf || buf.shown > 0) return false;
+    buffers.delete(id);
+    return true;
+  }
+
+  function isDirty(id) {
+    const b = buffers.get(id);
+    return b ? !!b.dirty : !!SAMPLES[id]?.dirty;
+  }
 
   const Engine = {
-    show, focus, save, saveAll, reveal, reset, relayout,
+    createView, destroyView, showIn, clearView, setActiveView, closeIn, release, isDirty,
+    show(id) { return activeView ? showIn(activeView.id, id) : false; },
+    focus() { activeView?.focus(); },
+    save, saveAll, reset, relayout, restoreScroll,
+    shownIn(viewId) { return views.get(viewId)?.buf?.id ?? null; },
+    reveal(line, col) { activeView?.reveal(line, col); },
+    run(name) { activeView?.run(name); },
     find: FindAPI,
     rekey, closeUnder, saveMany, detectLang, langLabel,
-    run: runLineCmd,
     setPath(id, path) { return !!path && rekey(id, path); },   // untitled → real path
-    dismissNotice() { if (active) active.notice = null; },   // banner stays hidden for this buffer session
-    open(id, name, lang, text, caret) {      // Tauri entry point — registers a real buffer
+    dismissNotice() {},   // per-view since split editor: the bar closes itself
+    // Tauri entry point — registers a real buffer. A buffer a view is showing is never replaced (returns false)
+    open(id, name, lang, text, caret) {
+      const cur = buffers.get(id);
+      if (cur && cur.shown > 0) return false;
       const buf = makeBuffer(id, { name, lang, unit: unitFor(lang), text, caret });
       // the tab id doubles as the file path — except untitled buffers, which
       // only get a real path through Save As
       buf.path = id.startsWith('untitled:') ? null : id;
       buffers.set(id, buf);
-      if (activeId === id) show(id);
+      return true;
     },
     onSel: null,
-    get activeId() { return activeId; },
+    onDirty: null,
+    get activeView() { return activeView?.id ?? null; },
+    get activeId() { return activeView?.buf?.id ?? null; },
   };
 
   window.Engine = Engine;
 
-  measure();
   document.fonts?.ready.then(relayout);
 })();
