@@ -10,6 +10,9 @@
      search_project(root, query, caseSensitive)  -> [{ path, line, text }]
      git_status(root)                            -> [{ path, status }]
      save_session(root, session) / load_session(root)
+     set_root(path)                              -> canonical root (confines file ops)
+     create_entry / rename_entry / delete_entry / duplicate_entry
+     reveal_in_file_manager(path)
 
    Every invoke() site is guarded on TAURI, so the browser mock keeps the
    exact same behavior.
@@ -28,11 +31,12 @@ let wsRoot = null;   // absolute workspace root (Tauri only)
 try { if (TAURI) wsRoot = localStorage.getItem('tencode-root'); } catch { /* private mode */ }
 
 const extOf = (n) => { const i = n.lastIndexOf('.'); return i < 0 ? '' : n.slice(i + 1).toLowerCase(); };
-const langFor = (n) => ({ rs: 'rust', json: 'json', toml: 'toml', md: 'markdown', markdown: 'markdown' }[extOf(n)] || 'plain');
+const langFor = (n) => (window.Engine?.detectLang ? window.Engine.detectLang(n) : 'plain');
 const iconFor = (name) => (extOf(name) === 'json' ? 'i-json' : 'i-file');
 
 /* ---------------------------------------------------------------- state */
 
+const THEMES = ['dark', 'light', 'midnight', 'nord', 'rose', 'forest', 'graphite', 'dawn'];
 const state = {
   screen: 'editor',     // 'editor' | 'settings' | 'welcome'
   view: 'explorer',     // sidebar view while screen === 'editor'
@@ -41,10 +45,11 @@ const state = {
   panelOpen: false,
   panelTab: 'terminal',
   overlay: null,        // null | 'commands' | 'files'
-  theme: 'dark',        // 'dark' | 'light' | 'midnight'
+  theme: 'dark',        // id di THEMES
   platform: 'linux',    // 'linux' | 'mac'
   fs: 13.5,
   activeTab: 'main-rs',
+  selPath: null,        // file tree selection (Tauri): absolute path or null
 };
 
 const html = document.documentElement;
@@ -55,11 +60,21 @@ const KB = {
     palette: 'Ctrl K', paletteSP: 'Ctrl ⇧ P', files: 'Ctrl P', sidebar: 'Ctrl B',
     zen: 'Ctrl ⇧ Z', terminal: 'Ctrl `', search: 'Ctrl ⇧ F', settings: 'Ctrl ,',
     new: 'Ctrl N', open: 'Ctrl O', save: 'Ctrl S', close: 'Ctrl W',
+    comment: 'Ctrl /', dupDown: 'Shift Alt ↓', dupUp: 'Shift Alt ↑', moveUp: 'Alt ↑', moveDown: 'Alt ↓',
+    delLine: 'Ctrl ⇧ K', lineBelow: 'Ctrl Enter', lineAbove: 'Ctrl ⇧ Enter', selLine: 'Ctrl L',
+    find: 'Ctrl F', replace: 'Ctrl H',
+    zoomIn: 'Ctrl +', zoomOut: 'Ctrl -', zoomReset: 'Ctrl 0',
+    newTerm: 'Ctrl ⇧ `',
   },
   mac: {
     palette: '⌘ K', paletteSP: '⌘⇧ P', files: '⌘ P', sidebar: '⌘ B',
     zen: '⌘⇧ Z', terminal: '⌃ `', search: '⌘⇧ F', settings: '⌘ ,',
     new: '⌘ N', open: '⌘ O', save: '⌘ S', close: '⌘ W',
+    comment: '⌘ /', dupDown: '⇧⌥ ↓', dupUp: '⇧⌥ ↑', moveUp: '⌥ ↑', moveDown: '⌥ ↓',
+    delLine: '⌘⇧ K', lineBelow: '⌘ Enter', lineAbove: '⌘⇧ Enter', selLine: '⌘ L',
+    find: '⌘ F', replace: '⌘ H',
+    zoomIn: '⌘ +', zoomOut: '⌘ -', zoomReset: '⌘ 0',
+    newTerm: '⌃ ⇧ `',
   },
 };
 
@@ -73,6 +88,8 @@ function apply() {
   app.classList.toggle('panel-open', state.panelOpen);
   app.classList.toggle('screen-settings', state.screen === 'settings');
   app.classList.toggle('screen-welcome', state.screen === 'welcome');
+  // Tauri: all tabs closed but still on the editor screen — nothing to type into
+  app.classList.toggle('no-buffer', !!TAURI && state.screen === 'editor' && !state.activeTab);
   $('.settings-view').hidden = state.screen !== 'settings';
   $('.welcome-view').hidden = state.screen !== 'welcome';
   $('.sidebar').dataset.view = state.view;
@@ -105,9 +122,11 @@ function apply() {
   // language label follows the active tab (mock id, or a real file path)
   let lang = { 'main-rs': 'Rust', 'lib-rs': 'Rust', 'conf-json': 'JSON' }[state.activeTab];
   if (!lang && state.activeTab && state.activeTab.includes('/')) {
-    lang = { rs: 'Rust', json: 'JSON', toml: 'TOML', md: 'Markdown', markdown: 'Markdown' }[extOf(state.activeTab)] || 'Plain Text';
+    lang = window.Engine?.langLabel ? window.Engine.langLabel(state.activeTab) : 'Plain Text';
   }
   $('#sb-lang span').textContent = lang || 'Plain Text';
+  // real terminal: visible only when its panel tab is showing on the editor screen (idempotent)
+  window.TermPanel?.setVisible(state.panelOpen && state.panelTab === 'terminal' && state.screen === 'editor' && !state.zen);
 }
 
 /* ---------------------------------------------------------------- views */
@@ -155,7 +174,7 @@ function renderCrumbs(parts) {
     .map((p, i) => {
       const cls = i === parts.length - 1 && parts.length > 1 ? 'crumb-sym' : '';
       const sep = i < parts.length - 1 ? '<span class="crumb-sep">›</span>' : '';
-      return `<span class="cb ${cls}">${p}</span>${sep}`;
+      return `<span class="cb ${cls}">${esc(p)}</span>${sep}`;
     })
     .join('');
 }
@@ -173,6 +192,7 @@ function activateTab(id) {
   window.Engine?.show(id);
   renderCrumbs(crumbsFor(id));
   apply();
+  restoreTreeMarks();
   scheduleSessionSave();
 }
 
@@ -189,6 +209,11 @@ function closeTab(t) {
   // dirty buffers ask before discarding — the .modified class mirrors buf.dirty
   const name = t.querySelector('.tab-name')?.textContent || t.dataset.tab;
   if (t.classList.contains('modified') && !window.confirm(`Discard changes to ${name}?`)) return;
+  closeTabForce(t);
+  if (TAURI && !$('.tab')) setScreen('welcome');   // Tauri may run out of tabs; browser never does
+}
+// no confirm and never leaves the editor screen: delete uses it too, and the tree must stay visible
+function closeTabForce(t) {
   const wasActive = state.activeTab === t.dataset.tab;
   t.remove();
   scheduleSessionSave();
@@ -198,10 +223,8 @@ function closeTab(t) {
   else {
     state.activeTab = null;
     apply();
-    if (TAURI) setScreen('welcome');   // Tauri may run out of tabs; browser never does
   }
 }
-
 // build a tab row from the same markup the static mock uses
 function ensureTab(id, name) {
   let t = tabById(id);
@@ -234,18 +257,21 @@ function newUntitled() {
 // untitled → saved: Engine.setPath re-keyed the buffer, refresh the tab chrome
 function rekeyTab(id, path) {
   if (!window.Engine?.setPath(id, path)) return;
-  const t = tabById(id);
-  if (t) {
-    const name = path.slice(path.lastIndexOf('/') + 1);
-    t.dataset.tab = path;
-    t.querySelector('.tab-name').textContent = name;
-    t.querySelector('.ticon use')?.setAttribute('href', `#${iconFor(name)}`);
-  }
+  retabDom(id, path);
   if (state.activeTab === id) state.activeTab = path;
   renderCrumbs(crumbsFor(path));
+  restoreTreeMarks();
   scheduleSessionSave();
 }
-
+// tab chrome follows a re-keyed buffer (Save As, rename in the tree)
+function retabDom(id, path) {
+  const t = tabById(id);
+  if (!t) return;
+  const name = path.slice(path.lastIndexOf('/') + 1);
+  t.dataset.tab = path;
+  t.querySelector('.tab-name').textContent = name;
+  t.querySelector('.ticon use')?.setAttribute('href', `#${iconFor(name)}`);
+}
 $$('.tab').forEach(wireTab);
 
 /* ----------------------------------------------------------------- tree */
@@ -259,15 +285,21 @@ function wireFolder(n) {
     const opening = !branch.classList.contains('open');
     branch.classList.toggle('open');
     n.setAttribute('aria-expanded', branch.classList.contains('open'));
+    if (TAURI) setSel(branch.dataset.path);
     if (TAURI && opening) loadBranchChildren(branch);   // lazy children via list_dir
   });
 }
 
 function wireFile(n) {
   n.addEventListener('click', () => {
+    if (TAURI) {
+      if (!n.dataset.path) return;
+      setSel(n.dataset.path);
+      openPath(n.dataset.path);   // activateTab re-marks .active
+      return;
+    }
     $$('.node.file').forEach((f) => f.classList.remove('active'));
     n.classList.add('active');
-    if (TAURI) { if (n.dataset.path) openPath(n.dataset.path); return; }
     const tab = TAB_FOR_FILE[n.dataset.name];
     if (tab) activateTab(tab);
   });
@@ -303,17 +335,34 @@ function refreshTreeDots() {
   });
 }
 
+// hover action icons (VS Code style); only rendered when file ops work (Tauri + open folder)
+const ROW_ACTS = {
+  fileNew: ['New File', 'i-file-plus'],
+  fileNewFolder: ['New Folder', 'i-folder-plus'],
+  fileRename: ['Rename', 'i-pencil'],
+  fileDelete: ['Delete', 'i-trash'],
+};
+function rowActsHtml(kind, isRoot = false) {
+  if (!fileReady()) return '';
+  const acts = kind === 'dir'
+    ? (isRoot ? ['fileNew', 'fileNewFolder'] : ['fileNew', 'fileNewFolder', 'fileRename', 'fileDelete'])
+    : ['fileRename', 'fileDelete'];
+  const btns = acts.map((a) => `<button type="button" class="row-act${a === 'fileDelete' ? ' danger' : ''}" data-act="${a}" title="${ROW_ACTS[a][0]}" aria-label="${ROW_ACTS[a][0]}"><svg class="icon"><use href="#${ROW_ACTS[a][1]}"/></svg></button>`).join('');
+  return `<span class="row-acts">${btns}</span>`;
+}
 // dynamic tree nodes reuse the exact static markup structure
 function buildFolder(entry) {
-  const b = el(`<div class="branch open">
-    <div class="node folder" role="treeitem" aria-expanded="true">
+  // closed until opened: "loaded" means treeCache.has(path), never the .open class
+  const b = el(`<div class="branch">
+    <div class="node folder" role="treeitem" aria-expanded="false">
       <span class="tw"><svg class="icon chev"><use href="#i-chevron"/></svg></span>
       <svg class="icon ficon"><use href="#i-folder"/></svg>
-      <span class="nname">${esc(entry.name)}</span>
+      <span class="nname">${esc(entry.name)}</span>${rowActsHtml('dir')}
     </div>
     <div class="branch-inner"></div>
   </div>`);
   b.dataset.path = entry.path;
+  b.querySelector('.node.folder').dataset.path = entry.path;
   wireFolder(b.querySelector('.node.folder'));
   return b;
 }
@@ -321,7 +370,7 @@ function buildFolder(entry) {
 function buildFile(entry) {
   const n = el(`<div class="node file" role="treeitem">
     <span class="tw"></span><svg class="icon ficon"><use href="#${iconFor(entry.name)}"/></svg>
-    <span class="nname">${esc(entry.name)}</span>${gitDotHtml(entry.path)}
+    <span class="nname">${esc(entry.name)}</span>${rowActsHtml('file')}${gitDotHtml(entry.path)}
   </div>`);
   n.dataset.path = entry.path;
   wireFile(n);
@@ -337,31 +386,109 @@ function renderTree() {
     <div class="node folder" role="treeitem" aria-expanded="true">
       <span class="tw"><svg class="icon chev"><use href="#i-chevron"/></svg></span>
       <svg class="icon ficon"><use href="#i-folder"/></svg>
-      <span class="nname">${esc(wsRoot.slice(wsRoot.lastIndexOf('/') + 1) || wsRoot)}</span>
+      <span class="nname">${esc(wsRoot.slice(wsRoot.lastIndexOf('/') + 1) || wsRoot)}</span>${rowActsHtml('dir', true)}
     </div>
     <div class="branch-inner"></div>
   </div>`);
   root.dataset.path = wsRoot;
-  const inner = root.querySelector('.branch-inner');
-  entries.forEach((e) => inner.appendChild(e.kind === 'dir' ? buildFolder(e) : buildFile(e)));
+  root.querySelector('.node.folder').dataset.path = wsRoot;
+  fillBranch(root.querySelector('.branch-inner'), entries);
   tree.appendChild(root);
   wireFolder(root.querySelector('.node.folder'));
+  restoreTreeMarks();
+}
+const fillBranch = (inner, entries) => {
+  inner.textContent = '';
+  entries.forEach((e) => inner.appendChild(e.kind === 'dir' ? buildFolder(e) : buildFile(e)));
+};
+
+/* ---- tree lookup, selection, partial reload ---- */
+
+// paths are never spliced into selectors: compare dataset.path instead
+const branchByPath = (p) => $$('.tree .branch').find((b) => b.dataset.path === p) || null;
+const nodeByPath = (p) => (p ? $$('.tree .node').find((n) => n.dataset.path === p) || null : null);
+// re-apply .active (open file) and .sel (selection) after any rebuild or tab change
+function restoreTreeMarks() {
+  if (!TAURI) return;
+  const act = state.activeTab && state.activeTab.startsWith('/') ? state.activeTab : null;
+  for (const n of $$('.tree .node')) {
+    const p = n.dataset.path;
+    if (!p) continue;
+    n.classList.toggle('sel', p === state.selPath);
+    if (n.classList.contains('file')) n.classList.toggle('active', p === act);
+  }
+}
+function setSel(p) {
+  state.selPath = p || null;
+  restoreTreeMarks();
+}
+const treeGen = new Map();       // path -> generation; bumped by invalidate() so stale loads are dropped
+const treeLoading = new Map();   // path -> in-flight load promise
+// forget the cached listing of `p` and everything below it
+function invalidate(p) {
+  treeGen.set(p, (treeGen.get(p) || 0) + 1);
+  for (const k of [...treeCache.keys()]) {
+    if (k === p || k.startsWith(`${p}/`)) {
+      treeCache.delete(k);
+      treeGen.set(k, (treeGen.get(k) || 0) + 1);
+    }
+  }
+}
+const openBranchDom = (b) => {
+  b.classList.add('open');
+  $('.node.folder', b)?.setAttribute('aria-expanded', 'true');
+};
+async function ensureLoaded(branch) {
+  await loadBranchChildren(branch);
+  openBranchDom(branch);
+}
+// refresh one branch from disk, touching only its own .branch-inner
+async function reloadBranch(path) {
+  if (!TAURI || !treeCache.has(path)) return;     // never loaded: nothing to refresh
+  const branch = branchByPath(path);
+  const wasLoaded = branch
+    ? $$('.branch', branch).filter((b) => b.dataset.path !== path && treeCache.has(b.dataset.path) && b.classList.contains('open')).map((b) => b.dataset.path)
+    : [];
+  invalidate(path);
+  const root0 = wsRoot;
+  let entries;
+  try { entries = await invoke('list_dir', { path }); }
+  catch { return; }                               // folder is gone; its parent reload will show that
+  if (wsRoot !== root0) return;
+  treeCache.set(path, entries);
+  const b = branchByPath(path);
+  if (!b) return;
+  fillBranch($('.branch-inner', b), entries);
+  for (const p of wasLoaded) {                    // shallow to deep (document order)
+    const sub = branchByPath(p);
+    if (!sub) continue;
+    await loadBranchChildren(sub);
+    openBranchDom(sub);
+  }
+  restoreTreeMarks();
 }
 
 // first expand of a folder fetches its children once and caches them
-async function loadBranchChildren(branch) {
+function loadBranchChildren(branch) {
   const path = branch.dataset.path;
-  if (!path || treeCache.has(path)) return;
+  if (!path) return Promise.resolve();
+  if (treeCache.has(path)) return treeLoading.get(path) || Promise.resolve();
+  const job = fetchBranch(branch, path).finally(() => { if (treeLoading.get(path) === job) treeLoading.delete(path); });
+  treeLoading.set(path, job);
+  return job;
+}
+async function fetchBranch(branch, path) {
   treeCache.set(path, []);                       // in-flight marker
+  const gen = treeGen.get(path) || 0;
   let entries;
   try { entries = await invoke('list_dir', { path }); }
-  catch { treeCache.delete(path); return; }
-  if (!treeCache.has(path)) return;              // workspace switched meanwhile
+  catch { if ((treeGen.get(path) || 0) === gen) treeCache.delete(path); return; }
+  // workspace switched or invalidated meanwhile: drop this result
+  if (!treeCache.has(path) || (treeGen.get(path) || 0) !== gen) return;
   treeCache.set(path, entries);
-  const inner = branch.querySelector('.branch-inner');
-  entries.forEach((e) => inner.appendChild(e.kind === 'dir' ? buildFolder(e) : buildFile(e)));
+  fillBranch($('.branch-inner', branch), entries);
+  restoreTreeMarks();
 }
-
 // open a file from the tree / search / git list: read -> buffer -> tab -> activate
 async function openPath(path, line = null) {
   if (!TAURI || !window.Engine) return;
@@ -390,7 +517,9 @@ async function openFolder() {
   let root;
   try { root = await invoke('open_folder'); } catch { return; }
   if (!root) return;                             // dialog cancelled
-  wsRoot = root;
+  wsRoot = root;                                 // canonical path; the backend already mounted it
+  closeInput?.();
+  state.selPath = null;
   try { localStorage.setItem('tencode-root', root); } catch { /* private mode */ }
   treeCache.clear();
   gitMap = {};
@@ -408,7 +537,435 @@ async function openFolder() {
   scheduleSessionSave();
 }
 
+/* ===================================================== tauri: file ops === */
+// Create / rename / delete / duplicate / copy path / reveal, driven from the
+// tree context menu, the palette and F2 / Delete. Every entry point is a
+// no-op without Tauri and an open folder, so the browser mock stays silent.
+
+const baseName = (p) => p.slice(p.lastIndexOf('/') + 1);
+const dirName = (p) => p.slice(0, p.lastIndexOf('/')) || '/';
+const joinPath = (dir, name) => (dir === '/' ? `/${name}` : `${dir}/${name}`);
+const errText = (e) => (typeof e === 'string' ? e : e?.message || String(e));
+const fileReady = () => !!(TAURI && wsRoot);
+const nextFrame = () => new Promise((r) => requestAnimationFrame(r));
+// re-point `p` when `oldP` (a file or a folder above it) moved to `newP`
+const remapPath = (p, oldP, newP) =>
+  (p === oldP ? newP : p.startsWith(`${oldP}/`) ? newP + p.slice(oldP.length) : p);
+
+// a single toast element, reused; text is always set via textContent
+let noticeTimer = null;
+function showNotice(text) {
+  const t = $('.tree-toast');
+  if (!t) return;
+  t.textContent = text;
+  t.hidden = false;
+  requestAnimationFrame(() => t.classList.add('show'));
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => {
+    t.classList.remove('show');
+    noticeTimer = setTimeout(() => { t.hidden = true; }, 160);
+  }, 4000);
+}
+
+// one file operation at a time; wraps only invoke + tree update, never the input's lifetime
+let fileOpBusy = false;
+async function runFileOp(fn, onError = showNotice) {
+  if (fileOpBusy) { showNotice('Another file operation is running'); return false; }
+  fileOpBusy = true;
+  try { await fn(); return true; }
+  catch (e) { onError(errText(e)); return false; }
+  finally { fileOpBusy = false; }
+}
+
+// mirrors the backend's validate_name (UX only; Rust re-validates)
+function checkName(name) {
+  if (!name) return 'Name cannot be empty';
+  if (name === '.' || name === '..') return `Invalid name: "${name}"`;
+  if (/[/\\\0]/.test(name)) return 'Invalid name: cannot contain / \\ or NUL';
+  if (new TextEncoder().encode(name).length > 255) return 'Name is too long (max 255 bytes)';
+  if (name.startsWith(' ') || name.endsWith(' ')) return 'Name cannot start or end with a space';
+  return '';
+}
+
+/* ---- inline input ---- */
+
+let closeInput = null;   // closes the active inline input (at most one)
+
+// create: a new row at the top of `inner`; rename: replaces `node`'s label.
+// onCommit(name) runs the op and throws on failure; the message shows under the input.
+function inlineInput({ inner, node, icon = 'i-file', initial = '', selectEnd = 0, onCommit }) {
+  closeInput?.();
+  const input = document.createElement('input');
+  input.className = 'tree-input';
+  input.value = initial;
+  input.spellcheck = false;
+  input.autocomplete = 'off';
+  input.setAttribute('aria-label', node ? 'Rename' : 'New name');
+  const err = document.createElement('div');
+  err.className = 'tree-input-err';
+  err.setAttribute('role', 'alert');
+  err.hidden = true;
+  let row = null;
+  let label = null;
+  let host;
+  if (node) {
+    host = node;
+    label = $('.nname', node);
+    label.hidden = true;
+    label.after(input);
+  } else {
+    row = el(`<div class="node tree-row"><span class="tw"></span><svg class="icon ficon"><use href="#${icon}"/></svg></div>`);
+    host = row;
+    row.appendChild(input);
+    inner.prepend(row);
+  }
+  host.classList.add('tree-row');
+  host.appendChild(err);
+
+  let focused = false;   // blur before the first focus (menu / palette hand-off) must not cancel
+  let busy = false;
+  const close = () => {
+    if (closeInput !== close) return;
+    closeInput = null;
+    input.remove();
+    err.remove();
+    if (row) row.remove();
+    else { label.hidden = false; host.classList.remove('tree-row'); }
+  };
+  const showErr = (msg) => { err.textContent = msg; err.hidden = false; };
+  const commit = async () => {
+    if (busy) return;
+    const name = input.value;
+    if (node && name === initial) { close(); return; }
+    const bad = checkName(name);
+    if (bad) { showErr(bad); return; }
+    busy = true;
+    input.disabled = true;
+    err.hidden = true;
+    const ok = await runFileOp(() => onCommit(name), showErr);
+    busy = false;
+    if (ok) { close(); return; }
+    if (closeInput !== close) return;   // tree was rebuilt meanwhile
+    input.disabled = false;
+    input.focus();
+  };
+  input.addEventListener('focus', () => { focused = true; });
+  input.addEventListener('blur', () => { if (focused && !busy) close(); });
+  input.addEventListener('input', () => { err.hidden = true; });
+  input.addEventListener('keydown', (e) => {
+    e.stopPropagation();   // app shortcuts must not fire while naming
+    if (e.key === 'Escape') { e.preventDefault(); close(); }
+    else if (e.key === 'Enter') { e.preventDefault(); commit(); }
+  });
+  closeInput = close;
+  requestAnimationFrame(() => {
+    if (closeInput !== close) return;
+    input.focus();
+    input.setSelectionRange(0, selectEnd);
+  });
+}
+
+/* ---- target resolution ---- */
+
+// the item actions apply to: selection, else the root
+function selTarget() {
+  const path = state.selPath || wsRoot;
+  return { path, isRoot: path === wsRoot, isDir: path === wsRoot || !!branchByPath(path) };
+}
+// make the tree visible (sidebar open, Explorer view) before showing anything in it
+async function showTree() {
+  state.zen = false;
+  showView('explorer');
+  await nextFrame();
+}
+// target for rename / duplicate / delete: a real item, never the root
+function itemTarget() {
+  if (!state.selPath) { showNotice('Select an item first'); return null; }
+  if (state.selPath === wsRoot) { showNotice('Cannot modify the workspace root'); return null; }
+  return selTarget();
+}
+// after a create/rename/duplicate: select the new path, or explain why it is not in the tree
+function selectNew(path) {
+  if (nodeByPath(path)) { setSel(path); return; }
+  setSel(null);
+  showNotice(`"${baseName(path)}" is hidden in the tree (dotfile)`);
+}
+
+/* ---- actions ---- */
+
+async function fileNew(kind) {
+  if (!fileReady()) return;
+  const t = selTarget();
+  const dir = t.isDir ? t.path : dirName(t.path);
+  await showTree();
+  const branch = branchByPath(dir);
+  if (!branch) return;
+  await ensureLoaded(branch);
+  inlineInput({
+    inner: $('.branch-inner', branch),
+    icon: kind === 'dir' ? 'i-folder' : 'i-file',
+    onCommit: async (name) => {
+      await invoke('create_entry', { parent: dir, name, kind });
+      const full = joinPath(dir, name);
+      await reloadBranch(dir);
+      if (kind === 'file') await openPath(full);
+      selectNew(full);
+      refreshGit();
+    },
+  });
+}
+
+async function fileRename(pathOverride) {
+  if (!fileReady()) return;
+  let path = pathOverride;
+  if (!path) { const t = itemTarget(); if (!t) return; path = t.path; }
+  await showTree();
+  const node = nodeByPath(path);
+  if (!node) return;
+  const name = baseName(path);
+  const isFile = node.classList.contains('file');
+  const dot = name.lastIndexOf('.');
+  inlineInput({
+    node,
+    initial: name,
+    selectEnd: isFile && dot > 0 ? dot : name.length,
+    onCommit: async (newName) => {
+      // pending writes must land before the move, or they would recreate the old path
+      try { await window.Engine?.saveMany(path); }
+      catch (e) { throw new Error(`Save failed: ${errText(e)}`); }
+      await invoke('rename_entry', { path, newName });
+      const parent = dirName(path);
+      const dest = joinPath(parent, newName);
+      // re-key tabs synchronously: the engine finds tabs through dataset.tab
+      $$('.tab').map((t) => t.dataset.tab)
+        .filter((id) => id === path || id.startsWith(`${path}/`))
+        .forEach((id) => {
+          const nid = remapPath(id, path, dest);
+          window.Engine?.rekey(id, nid);
+          retabDom(id, nid);
+        });
+      if (state.selPath) state.selPath = remapPath(state.selPath, path, dest);
+      if (state.activeTab) state.activeTab = remapPath(state.activeTab, path, dest);
+      if (state.activeTab) renderCrumbs(crumbsFor(state.activeTab));
+      apply();
+      scheduleSessionSave();
+      invalidate(path);
+      await reloadBranch(parent);
+      selectNew(dest);
+      refreshGit();
+    },
+  });
+}
+
+async function fileDuplicate() {
+  if (!fileReady()) return;
+  const t = itemTarget();
+  if (!t) return;
+  await showTree();
+  let copy = null;
+  await runFileOp(async () => {
+    const full = await invoke('duplicate_entry', { path: t.path });
+    copy = joinPath(dirName(t.path), baseName(full));
+    await reloadBranch(dirName(t.path));
+    refreshGit();
+  });
+  if (!copy) return;
+  selectNew(copy);
+  if (nodeByPath(copy)) fileRename(copy);
+}
+
+async function fileDelete() {
+  if (!fileReady()) return;
+  const t = itemTarget();
+  if (!t) return;
+  const name = baseName(t.path);
+  const what = t.isDir ? `"${name}" and its contents` : `"${name}"`;
+  if (!window.confirm(`Move ${what} to Trash?`)) return;
+  const parent = dirName(t.path);
+  await runFileOp(async () => {
+    let deleted = false;
+    try {
+      try { await invoke('delete_entry', { path: t.path, permanent: false }); }
+      catch (e) {
+        const msg = errText(e);
+        if (!msg.startsWith('TRASH_UNAVAILABLE:')) throw e;
+        const detail = msg.slice('TRASH_UNAVAILABLE:'.length).trim();
+        if (!window.confirm(`Trash unavailable (${detail}). Delete "${name}" permanently? This cannot be undone.`)) return;
+        await invoke('delete_entry', { path: t.path, permanent: true });
+      }
+      deleted = true;
+    } finally {
+      // success or not, the tree must match the disk again
+      if (deleted) {
+        window.Engine?.closeUnder(t.path);
+        $$('.tab').filter((tab) => tab.dataset.tab === t.path || tab.dataset.tab.startsWith(`${t.path}/`))
+          .forEach(closeTabForce);
+        invalidate(t.path);
+        if (state.selPath === t.path || state.selPath?.startsWith(`${t.path}/`)) state.selPath = null;
+      }
+      await reloadBranch(parent);
+      refreshGit();
+    }
+  });
+}
+
+async function writeClipboard(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch { /* fall through */ }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0';
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch { /* unsupported */ }
+  ta.remove();
+  return ok;
+}
+async function copyPath(relative) {
+  if (!fileReady()) return;
+  const p = state.selPath || wsRoot;
+  const text = relative ? (p === wsRoot ? '.' : toRel(p)) : p;
+  if (!(await writeClipboard(text))) showNotice('Could not copy to the clipboard');
+}
+
+async function revealPath() {
+  if (!fileReady()) return;
+  await runFileOp(() => invoke('reveal_in_file_manager', { path: state.selPath || wsRoot }));
+}
+
+const FILE_ACTIONS = {
+  fileNew: () => fileNew('file'),
+  fileNewFolder: () => fileNew('dir'),
+  fileRename: () => fileRename(),
+  fileDuplicate,
+  fileDelete,
+  copyPath: () => copyPath(false),
+  copyRelPath: () => copyPath(true),
+  reveal: revealPath,
+};
+
+/* ---- context menu ---- */
+
+const ctxMenu = $('#ctx-menu');
+const MENU_ITEMS = [
+  { act: 'fileNew', label: 'New File' },
+  { act: 'fileNewFolder', label: 'New Folder' },
+  { sep: true },
+  { act: 'fileRename', label: 'Rename', key: 'F2', item: true },
+  { act: 'fileDuplicate', label: 'Duplicate', item: true },
+  { act: 'fileDelete', label: 'Delete', key: 'Del', item: true, danger: true },
+  { sep: true },
+  { act: 'copyPath', label: 'Copy Path' },
+  { act: 'copyRelPath', label: 'Copy Relative Path' },
+  { sep: true },
+  { act: 'reveal', label: 'Reveal in File Manager' },
+];
+let menuRows = [];
+let menuIdx = -1;
+const ctxOpen = () => !!ctxMenu && !ctxMenu.hidden;
+
+function paintMenu() { menuRows.forEach((r, i) => r.classList.toggle('focus', i === menuIdx)); }
+function closeCtxMenu() {
+  if (!ctxOpen()) return;
+  ctxMenu.classList.remove('open');
+  ctxMenu.hidden = true;
+  menuRows = [];
+  menuIdx = -1;
+}
+function openCtxMenu(x, y, isRoot) {
+  ctxMenu.textContent = '';
+  menuRows = [];
+  MENU_ITEMS.forEach((m) => {
+    if (m.sep) { if (!ctxMenu.lastElementChild?.classList.contains('ctx-sep')) ctxMenu.appendChild(el('<div class="ctx-sep" role="separator"></div>')); return; }
+    if (m.item && isRoot) return;   // the root cannot be renamed, duplicated or deleted
+    const row = el(`<div class="ctx-item${m.danger ? ' danger' : ''}" role="menuitem"><span class="ctx-label"></span><span class="ctx-key"></span></div>`);
+    $('.ctx-label', row).textContent = m.label;
+    $('.ctx-key', row).textContent = m.key || '';
+    row.dataset.act = m.act;
+    ctxMenu.appendChild(row);
+    menuRows.push(row);
+  });
+  const last = ctxMenu.lastElementChild;
+  if (last?.classList.contains('ctx-sep')) last.remove();
+  ctxMenu.hidden = false;
+  const w = ctxMenu.offsetWidth;
+  const h = ctxMenu.offsetHeight;
+  ctxMenu.style.left = `${Math.max(4, Math.min(x, window.innerWidth - w - 4))}px`;
+  ctxMenu.style.top = `${Math.max(4, Math.min(y, window.innerHeight - h - 4))}px`;
+  menuIdx = -1;
+  paintMenu();
+  requestAnimationFrame(() => ctxMenu.classList.add('open'));
+}
+function runMenuRow(row) {
+  if (!row) return;
+  const act = row.dataset.act;
+  closeCtxMenu();
+  FILE_ACTIONS[act]?.();
+}
+
+if (ctxMenu) {
+  ctxMenu.addEventListener('click', (e) => runMenuRow(e.target.closest('.ctx-item')));
+  ctxMenu.addEventListener('contextmenu', (e) => e.preventDefault());
+  ctxMenu.addEventListener('pointermove', (e) => {
+    const row = e.target.closest('.ctx-item');
+    if (row) { menuIdx = menuRows.indexOf(row); paintMenu(); }
+  });
+  // capture phase: while the menu is open it owns the keyboard, focus stays where it was
+  window.addEventListener('keydown', (e) => {
+    if (!ctxOpen()) return;
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeCtxMenu(); return; }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault(); e.stopPropagation();
+      const d = e.key === 'ArrowDown' ? 1 : -1;
+      menuIdx = menuIdx < 0 ? (d > 0 ? 0 : menuRows.length - 1) : (menuIdx + d + menuRows.length) % menuRows.length;
+      paintMenu();
+      return;
+    }
+    if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); runMenuRow(menuRows[menuIdx]); }
+  }, true);
+  window.addEventListener('pointerdown', (e) => { if (ctxOpen() && !ctxMenu.contains(e.target)) closeCtxMenu(); }, true);
+  window.addEventListener('scroll', () => closeCtxMenu(), true);
+  window.addEventListener('blur', closeCtxMenu);
+  // row action icons: one capturing listener so the row's own click (toggle / open) never fires
+  $('.tree').addEventListener('click', (e) => {
+    const btn = e.target.closest('.row-act');
+    if (!btn) return;
+    e.stopPropagation();
+    e.preventDefault();
+    const node = btn.closest('.node');
+    const path = node?.dataset.path;
+    if (!fileReady() || !path || closeInput) return;
+    setSel(path);
+    FILE_ACTIONS[btn.dataset.act]?.();
+  }, true);
+  $('.tree').addEventListener('contextmenu', (e) => {
+    if (!fileReady() || e.target.closest('.tree-input')) return;   // browser mock: native menu
+    e.preventDefault();
+    const node = e.target.closest('.node');
+    setSel(node?.dataset.path || null);
+    openCtxMenu(e.clientX, e.clientY, selTarget().isRoot);
+  });
+}
+
+// F2 / Delete act on the tree selection, only when the tree is what the user is looking at
+function treeKeysOk() {
+  if (!fileReady() || !state.selPath || closeInput) return false;
+  if (state.screen !== 'editor' || state.view !== 'explorer' || !state.sidebarOpen || state.zen) return false;
+  const a = document.activeElement;
+  return !(a && (a.matches('input, textarea, select') || a.isContentEditable));
+}
+
 /* ---------------------------------------------------------------- panel */
+// open the bottom panel on the Terminal tab (used by the real terminal and palette actions)
+function openTerminalPanel() {
+  state.panelOpen = true;
+  state.panelTab = 'terminal';
+  if (state.screen === 'settings') state.screen = 'editor';
+  $$('.ptab').forEach((x) => x.classList.toggle('active', x.dataset.ptab === 'terminal'));
+  $$('.panel-body [data-pv]').forEach((p) => { p.hidden = p.dataset.pv !== 'terminal'; });
+  apply();
+}
 
 $$('.ptab').forEach((t) => t.addEventListener('click', () => {
   state.panelTab = t.dataset.ptab;
@@ -418,6 +975,7 @@ $$('.ptab').forEach((t) => t.addEventListener('click', () => {
   apply();
 }));
 
+$('#term-new')?.addEventListener('click', () => { if (window.TermPanel?.available) window.TermPanel.newTerminal(); });
 /* -------------------------------------------------------------- resizers */
 
 function makeResizer(node, axis, onMove) {
@@ -459,26 +1017,54 @@ let palIndex = 0;
 /* ------------------------------------------------------------ mock data */
 
 const COMMANDS = [
-  { g: 'File', icon: 'i-plus', t: 'New File', d: 'Create an empty file in the workspace', k: 'new', act: 'newFile' },
+  { g: 'File', icon: 'i-plus', t: 'New File', d: 'Create an empty file in the workspace', k: 'new', act: 'fileNew' },
+  { g: 'File', icon: 'i-folder', t: 'New Folder', d: 'Create a folder in the tree', act: 'fileNewFolder' },
+  { g: 'File', icon: 'i-file', t: 'Rename', d: 'Rename the selected file or folder', act: 'fileRename' },
+  { g: 'File', icon: 'i-file', t: 'Duplicate', d: 'Copy the selected item next to itself', act: 'fileDuplicate' },
+  { g: 'File', icon: 'i-x', t: 'Delete', d: 'Move the selected item to Trash', act: 'fileDelete' },
+  { g: 'File', icon: 'i-file', t: 'Copy Path', d: 'Absolute path of the selected item', act: 'copyPath' },
+  { g: 'File', icon: 'i-file', t: 'Copy Relative Path', d: 'Path relative to the workspace root', act: 'copyRelPath' },
+  { g: 'File', icon: 'i-folder', t: 'Reveal in File Manager', d: 'Show the selected item in the system file manager', act: 'reveal' },
   { g: 'File', icon: 'i-folder', t: 'Open Folder…', d: 'Open a project directory', k: 'open', act: 'openFolder' },
   { g: 'File', icon: 'i-file', t: 'Save', d: 'Save the active editor', k: 'save', act: 'noop' },
   { g: 'File', icon: 'i-file', t: 'Save All', d: 'Save every modified editor', act: 'saveAll' },
   { g: 'File', icon: 'i-x', t: 'Close Tab', d: 'Close the active editor', k: 'close', act: 'closeTab' },
+  { g: 'Edit', icon: 'i-file', t: 'Toggle Line Comment', d: 'Comment or uncomment the selected lines', k: 'comment', act: 'toggleComment' },
+  { g: 'Edit', icon: 'i-file', t: 'Duplicate Line Down', d: 'Copy the line or selection below', k: 'dupDown', act: 'duplicateDown' },
+  { g: 'Edit', icon: 'i-file', t: 'Duplicate Line Up', d: 'Copy the line or selection above', k: 'dupUp', act: 'duplicateUp' },
+  { g: 'Edit', icon: 'i-file', t: 'Move Line Up', d: 'Swap the selected lines with the one above', k: 'moveUp', act: 'moveUp' },
+  { g: 'Edit', icon: 'i-file', t: 'Move Line Down', d: 'Swap the selected lines with the one below', k: 'moveDown', act: 'moveDown' },
+  { g: 'Edit', icon: 'i-x', t: 'Delete Line', d: 'Remove the selected lines', k: 'delLine', act: 'deleteLine' },
+  { g: 'Edit', icon: 'i-plus', t: 'Insert Line Below', d: 'Open a new indented line below', k: 'lineBelow', act: 'insertBelow' },
+  { g: 'Edit', icon: 'i-plus', t: 'Insert Line Above', d: 'Open a new indented line above', k: 'lineAbove', act: 'insertAbove' },
+  { g: 'Edit', icon: 'i-search', t: 'Find in File', d: 'Search the active file; F3 / Shift+F3 step through matches', k: 'find', act: 'findInFile' },
+  { g: 'Edit', icon: 'i-search', t: 'Replace in File', d: 'Find and replace in the active file', k: 'replace', act: 'replaceInFile' },
+  { g: 'Edit', icon: 'i-file', t: 'Select Line', d: 'Select the current line; repeat to extend', k: 'selLine', act: 'selectLine' },
   { g: 'View', icon: 'i-command', t: 'Command Palette', d: 'Run any command', k: 'paletteSP', act: 'noop' },
   { g: 'View', icon: 'i-search', t: 'Quick Open…', d: 'Go to file', k: 'files', act: 'quickOpen' },
   { g: 'View', icon: 'i-files', t: 'Toggle Sidebar', d: 'Show or hide the file tree', k: 'sidebar', act: 'toggleSidebar' },
   { g: 'View', icon: 'i-zap', t: 'Toggle Zen Mode', d: 'Editor only — the chrome disappears', k: 'zen', act: 'toggleZen' },
   { g: 'View', icon: 'i-terminal', t: 'Toggle Terminal', d: 'Show or hide the bottom panel', k: 'terminal', act: 'togglePanel' },
   { g: 'View', icon: 'i-search', t: 'Search in Project', d: 'Find text across files', k: 'search', act: 'showSearch' },
+  { g: 'View', icon: 'i-plus', t: 'View: Zoom In', d: 'Scale the whole interface up', k: 'zoomIn', act: 'zoomIn' },
+  { g: 'View', icon: 'i-minus', t: 'View: Zoom Out', d: 'Scale the whole interface down', k: 'zoomOut', act: 'zoomOut' },
+  { g: 'View', icon: 'i-reset', t: 'View: Reset Zoom', d: 'Back to 100%', k: 'zoomReset', act: 'zoomReset' },
   { g: 'View', icon: 'i-gear', t: 'Open Settings', d: 'Theme, editor and files', k: 'settings', act: 'openSettings' },
   { g: 'Preferences', icon: 'i-gear', t: 'Theme: Lumen Dark', d: 'Warm neutral, soft amber accent', act: 'themeDark' },
   { g: 'Preferences', icon: 'i-gear', t: 'Theme: Lumen Light', d: 'Paper-like, soft daylight', act: 'themeLight' },
   { g: 'Preferences', icon: 'i-gear', t: 'Theme: Lumen Midnight', d: 'Cool blue-gray, deep focus', act: 'themeMidnight' },
+  { g: 'Preferences', icon: 'i-gear', t: 'Theme: Lumen Nord', d: 'Cool arctic blue-gray', act: 'themeNord' },
+  { g: 'Preferences', icon: 'i-gear', t: 'Theme: Lumen Rose', d: 'Dark plum, rose accent', act: 'themeRose' },
+  { g: 'Preferences', icon: 'i-gear', t: 'Theme: Lumen Forest', d: 'Green-tinted dark, sage accent', act: 'themeForest' },
+  { g: 'Preferences', icon: 'i-gear', t: 'Theme: Lumen Graphite', d: 'Neutral gray, high contrast', act: 'themeGraphite' },
+  { g: 'Preferences', icon: 'i-gear', t: 'Theme: Lumen Dawn', d: 'Warm cream light, teal accent', act: 'themeDawn' },
   { g: 'Git', icon: 'i-git-branch', t: 'Commit…', d: 'Stage and commit changes', act: 'showGit' },
   { g: 'Git', icon: 'i-git-branch', t: 'Pull', d: 'Fetch and merge from origin', act: 'noop' },
   { g: 'Git', icon: 'i-git-branch', t: 'Push', d: 'Publish commits to origin', act: 'noop' },
-  { g: 'Terminal', icon: 'i-terminal', t: 'New Terminal', d: 'Spawn a shell in the project root', k: 'terminal', act: 'togglePanel' },
-  { g: 'Terminal', icon: 'i-terminal', t: 'Clear Terminal', d: 'Reset the scrollback', act: 'clearTerm' },
+  { g: 'Terminal', icon: 'i-terminal', t: 'Terminal: New Terminal', d: 'Spawn a shell in the project root', k: 'newTerm', act: 'termNew' },
+  { g: 'Terminal', icon: 'i-terminal', t: 'Terminal: Kill Terminal', d: 'Close the active terminal', act: 'termKill' },
+  { g: 'Terminal', icon: 'i-terminal', t: 'Terminal: Clear', d: 'Clear the terminal scrollback', act: 'clearTerm' },
+  { g: 'Terminal', icon: 'i-terminal', t: 'Terminal: Focus Terminal', d: 'Move the cursor into the terminal', act: 'termFocus' },
   { g: 'Developer', icon: 'i-zap', t: 'Toggle Welcome Screen', d: 'Preview the empty state', act: 'toggleWelcome' },
   { g: 'Developer', icon: 'i-command', t: 'Toggle Window Controls', d: 'Switch between macOS and Linux titlebar', act: 'toggleControls' },
   { g: 'Developer', icon: 'i-history', t: 'Reset Mock State', d: 'Restore the default layout', act: 'resetState' },
@@ -669,7 +1255,8 @@ function runPal(i) {
 
 const ACTIONS = {
   noop: () => {},
-  newFile: newUntitled,
+  // New File: tree action in Tauri with a folder open, otherwise the old in-memory buffer
+  fileNew: () => (fileReady() ? FILE_ACTIONS.fileNew() : newUntitled()),
   saveAll: () => window.Engine?.saveAll(),
   openFolder,
   quickOpen: () => {
@@ -683,13 +1270,38 @@ const ACTIONS = {
   toggleZen,
   togglePanel,
   showSearch: () => showView('search'),
+  findInFile: () => window.Engine?.find.open(false),
+  replaceInFile: () => window.Engine?.find.open(true),
   showGit: () => showView('git'),
   openSettings: () => setScreen('settings'),
   themeDark: () => setTheme('dark'),
   themeLight: () => setTheme('light'),
   themeMidnight: () => setTheme('midnight'),
+  themeNord: () => setTheme('nord'),
+  themeRose: () => setTheme('rose'),
+  themeForest: () => setTheme('forest'),
+  themeGraphite: () => setTheme('graphite'),
+  themeDawn: () => setTheme('dawn'),
   closeTab: () => $('.tab.active .tab-close')?.click(),
-  clearTerm: () => { $$('.pterm .tl').forEach((n, i) => { if (i > 0) n.remove(); }); },
+  zoomIn: () => stepZoom(1),
+  zoomOut: () => stepZoom(-1),
+  zoomReset: () => stepZoom(0),
+  ...Object.fromEntries(['toggleComment', 'duplicateDown', 'duplicateUp', 'moveUp', 'moveDown', 'deleteLine',
+    'insertBelow', 'insertAbove', 'selectLine'].map((n) => [n, () => window.Engine?.run(n)])),
+  clearTerm: () => {
+    if (window.TermPanel?.available) { window.TermPanel.clear(); requestAnimationFrame(() => window.TermPanel.focus()); return; }
+    $$('.pterm .tl').forEach((n, i) => { if (i > 0) n.remove(); });   // browser mock
+  },
+  termNew: () => {
+    if (window.TermPanel?.available) { window.TermPanel.newTerminal(); return; }
+    state.panelOpen = true; state.panelTab = 'terminal'; apply();      // browser mock: just show the panel
+  },
+  termKill: () => window.TermPanel?.killActive(),
+  termFocus: () => {
+    if (!window.TermPanel?.available) return;
+    openTerminalPanel();
+    requestAnimationFrame(() => window.TermPanel.focus());
+  },
   toggleWelcome: () => setScreen(state.screen === 'welcome' ? 'editor' : 'welcome'),
   toggleControls: () => { state.platform = state.platform === 'mac' ? 'linux' : 'mac'; apply(); },
   resetState: () => {
@@ -708,9 +1320,14 @@ const ACTIONS = {
   },
 };
 
+// file actions are meaningless without Tauri and a folder; fileNew above handles its own fallback
+for (const [k, fn] of Object.entries(FILE_ACTIONS)) { if (k !== 'fileNew') ACTIONS[k] = fn; }
+
 /* ------------------------------------------------------- open / close */
 
+let paletteReturn = null;   // 'terminal' when the palette was opened from the terminal
 function openPalette(mode) {
+  paletteReturn = window.TermPanel?.hasFocus() ? 'terminal' : null;
   state.overlay = mode;
   palInput.value = '';
   palInput.placeholder = mode === 'files' ? 'Search files by name…' : 'Type a command…';
@@ -730,6 +1347,7 @@ function closePalette() {
   scrim.classList.remove('open');
   setTimeout(() => { palette.hidden = true; scrim.hidden = true; }, 150);
   palInput.blur();
+  if (paletteReturn === 'terminal') { paletteReturn = null; requestAnimationFrame(() => window.TermPanel?.focus()); return; }
   if (state.screen === 'editor') window.Engine?.focus();
 }
 
@@ -922,11 +1540,12 @@ function scheduleSessionSave() {
 }
 
 // reopen the persisted tabs (missing files are skipped)
-async function restoreSession() {
+async function restoreSession(remap = (p) => p) {
   let session;
   try { session = await invoke('load_session', { root: wsRoot }); } catch { return; }
   if (!session || !Array.isArray(session.tabs)) return;
-  for (const p of session.tabs) {
+  const tabs = session.tabs.map((p) => (typeof p === 'string' ? remap(p) : p));
+  for (const p of tabs) {
     if (typeof p !== 'string' || !p) continue;
     try {
       const text = await invoke('read_file', { path: p });
@@ -935,35 +1554,54 @@ async function restoreSession() {
       ensureTab(p, name);
     } catch { /* missing file — skip that tab */ }
   }
-  const activePath = session.tabs[session.activeTab];
+  const activePath = tabs[session.activeTab];
   const pick = (activePath && tabById(activePath)) ? activePath : $('.tab')?.dataset.tab;
   if (pick) activateTab(pick);
 }
 
 // startup: mount the stored root, render the tree, restore tabs — or welcome
 async function bootTauri() {
+  // first, before the welcome early-return: the terminal does not need a workspace
+  if (window.TermPanel?.available) {
+    try {
+      await window.TermPanel.init({
+        invoke, listen: TAURI.event.listen.bind(TAURI.event), getRoot: () => wsRoot, getFontSize: () => state.fs,
+        getPanelTab: () => state.panelTab, notice: showNotice, openPanel: openTerminalPanel, zoomDir,
+        restoreFocus: () => { if (state.screen === 'editor' && !state.zen) window.Engine?.focus(); },
+      });
+    } catch (err) { console.warn('terminal init failed', err); }
+  }
   if (!wsRoot) { setScreen('welcome'); return; }
+  const stored = wsRoot;
   let entries;
-  try { entries = await invoke('list_dir', { path: wsRoot }); }
-  catch {
+  try {
+    wsRoot = await invoke('set_root', { path: stored });   // canonical; confines file ops to it
+    entries = await invoke('list_dir', { path: wsRoot });
+  } catch {
     wsRoot = null;                               // stored root vanished
     try { localStorage.removeItem('tencode-root'); } catch { /* private mode */ }
     setScreen('welcome');
     return;
   }
+  // a symlinked or non-canonical stored root: rewrite it and map restored tab paths (per component)
+  if (wsRoot !== stored) {
+    try { localStorage.setItem('tencode-root', wsRoot); } catch { /* private mode */ }
+  }
   treeCache.set(wsRoot, entries);
   renderTree();
   refreshGit();
-  await restoreSession();
+  await restoreSession((p) => remapPath(p, stored, wsRoot));
   setScreen('editor');
 }
 
 /* ========================================================== settings === */
 
 function setTheme(t) {
+  if (!THEMES.includes(t)) t = 'dark';
   state.theme = t;
   try { localStorage.setItem('tencode-theme', t); } catch { /* private mode */ }
   apply();
+  window.TermPanel?.applyTheme();
 }
 
 $$('.theme-card').forEach((c) => c.addEventListener('click', () => setTheme(c.dataset.themeSet)));
@@ -976,16 +1614,13 @@ $$('.sw').forEach((s) => s.addEventListener('click', () => {
     c.style.fontFeatureSettings = on ? '"calt" 1, "liga" 1' : '"calt" 0, "liga" 0');
 }));
 
-$$('#fs-dec, #fs-inc').forEach((b) => b.addEventListener('click', () => {
-  state.fs = Math.min(18, Math.max(11, state.fs + (b.id === 'fs-inc' ? 0.5 : -0.5)));
-  html.style.setProperty('--fs-code', `${state.fs}px`);
-  $('#fs-value').textContent = state.fs.toFixed(1);
-  window.Engine?.relayout();
-}));
+$$('#fs-dec, #fs-inc').forEach((b) => b.addEventListener('click', () => setFontSize(state.fs + (b.id === 'fs-inc' ? 0.5 : -0.5))));
 
 /* ======================================================= keybindings === */
 
 window.addEventListener('keydown', (e) => {
+  // terminal focused: the shell owns every key except the pass-through list
+  if (window.TermPanel?.owns(e) && !window.TermPanel.passThrough(e)) return;
   const mod = e.ctrlKey || e.metaKey;
   const key = e.key.toLowerCase();
 
@@ -1006,9 +1641,19 @@ window.addEventListener('keydown', (e) => {
   if (mod && !e.shiftKey && key === 'p') { e.preventDefault(); openPalette('files'); return; }
   if (mod && key === 'b') { e.preventDefault(); toggleSidebar(); return; }
   if (mod && e.shiftKey && key === 'z') { e.preventDefault(); toggleZen(); return; }
-  if (mod && e.key === '`') { e.preventDefault(); togglePanel(); return; }
+  if (mod && !e.altKey && (e.code === 'Backquote' || e.key === '`' || e.key === '~')) {
+    e.preventDefault();
+    if (e.shiftKey) ACTIONS.termNew(); else togglePanel();
+    return;
+  }
   if (mod && e.shiftKey && key === 'f') { e.preventDefault(); showView('search'); return; }
   if (mod && e.key === ',') { e.preventDefault(); setScreen('settings'); return; }
+  // tree file ops on the selected item
+  if (!mod && !e.altKey && !e.shiftKey && (e.key === 'F2' || e.key === 'Delete') && treeKeysOk()) {
+    e.preventDefault();
+    if (e.key === 'F2') fileRename(); else fileDelete();
+    return;
+  }
   // file commands — every branch preventDefaults so the webview never acts on them
   if (mod && e.shiftKey && key === 's') { e.preventDefault(); window.Engine?.saveAll(); return; }
   if (mod && key === 's') { e.preventDefault(); window.Engine?.save(); return; }
@@ -1030,11 +1675,214 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
+/* ================================================================ zoom === */
+const ZOOM_STEPS = [70, 80, 90, 100, 110, 125, 150, 175, 200];
+const ZOOM_KEY = 'tencode-zoom';
+// pure: stored/arbitrary value -> a valid step (default 100)
+const validZoom = (v) => { const n = Number(v); return ZOOM_STEPS.includes(n) ? n : 100; };
+// pure: next step in direction dir (+1/-1), clamped; 0 resets
+function nextZoom(cur, dir) {
+  if (dir === 0) return 100;
+  let i = ZOOM_STEPS.indexOf(cur);
+  if (i < 0) i = ZOOM_STEPS.indexOf(100);
+  return ZOOM_STEPS[Math.max(0, Math.min(ZOOM_STEPS.length - 1, i + dir))];
+}
+// pure: key event -> 1 (in) / -1 (out) / 0 (reset) / null. Ctrl or Cmd only, no Alt (AltGr).
+function zoomDir(e) {
+  if (!(e.ctrlKey || e.metaKey) || e.altKey) return null;
+  const k = e.key, c = e.code;
+  if (c === 'NumpadAdd' || k === '+' || k === '=' || c === 'Equal') return 1;
+  if (c === 'NumpadSubtract' || k === '-' || k === '_' || c === 'Minus') return -1;
+  if (c === 'Numpad0' || c === 'Digit0' || k === '0') return 0;
+  return null;
+}
+let zoomPct = 100;
+let zoomHintTimer = null;
+function showZoomHint(text) {
+  let h = $('#zoom-hint');
+  if (!h) { h = el('<div id="zoom-hint" role="status"></div>'); document.body.appendChild(h); }
+  h.textContent = text;
+  requestAnimationFrame(() => h.classList.add('show'));
+  clearTimeout(zoomHintTimer);
+  zoomHintTimer = setTimeout(() => h.classList.remove('show'), 1000);
+}
+function applyZoom(pct, hint) {
+  zoomPct = validZoom(pct);
+  const wv = TAURI?.webview?.getCurrentWebview?.();
+  if (wv?.setZoom) {
+    html.style.removeProperty('zoom');
+    Promise.resolve(wv.setZoom(zoomPct / 100)).catch(() => { html.style.zoom = String(zoomPct / 100); });
+  } else {
+    html.style.zoom = String(zoomPct / 100);   // browser mock mode
+  }
+  try { localStorage.setItem(ZOOM_KEY, String(zoomPct)); } catch { /* private mode */ }
+  requestAnimationFrame(() => { window.Engine?.relayout(); window.TermPanel?.remeasure(); });
+  if (hint) showZoomHint(`Zoom ${zoomPct}%`);
+}
+function stepZoom(dir) { closeGearMenu(false); applyZoom(nextZoom(zoomPct, dir), true); }
+// capture phase: wins over the editor, find widget and palette inputs, and over the webview's own zoom
+window.addEventListener('keydown', (e) => {
+  if (window.TermPanel?.owns(e) && !window.TermPanel.passThrough(e)) return;
+  const d = zoomDir(e);
+  if (d === null) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  if (!e.repeat || d !== 0) stepZoom(d);
+}, true);
+// Ctrl+wheel: over the editor change the code font size, elsewhere just block the webview zoom
+let wheelAt = 0;
+window.addEventListener('wheel', (e) => {
+  if (!(e.ctrlKey || e.metaKey)) return;
+  e.preventDefault();
+  if (!e.target.closest?.('#editor-surface') || !e.deltaY) return;
+  const now = performance.now();
+  if (now - wheelAt < 50) return;
+  wheelAt = now;
+  setFontSize(state.fs + (e.deltaY < 0 ? 1 : -1));
+}, { passive: false, capture: true });
+/* ============================================================ gear menu === */
+const gearBtn = $('.rail-btn[data-view="settings"]');
+const gearMenu = $('#gear-menu');
+const THEME_NAMES = { dark: 'Lumen Dark', light: 'Lumen Light', midnight: 'Midnight', nord: 'Nord', rose: 'Rose',
+  forest: 'Forest', graphite: 'Graphite', dawn: 'Dawn' };
+// pure: keep a w×h box at (x,y) fully inside the viewport with margin m
+function clampPos(x, y, w, h, vw, vh, m = 8) {
+  return { x: Math.max(m, Math.min(x, vw - w - m)), y: Math.max(m, Math.min(y, vh - h - m)) };
+}
+function setFontSize(v) {
+  state.fs = Math.min(18, Math.max(11, v));
+  html.style.setProperty('--fs-code', `${state.fs}px`);
+  $('#fs-value').textContent = state.fs.toFixed(1);
+  try { localStorage.setItem('tencode-fs', String(state.fs)); } catch { /* private mode */ }
+  window.Engine?.relayout();
+  window.TermPanel?.setFontSize(state.fs);
+}
+const gearOpen = () => !!gearMenu && !gearMenu.hidden;
+function gearItems() {
+  const kb = KB[state.platform];
+  const items = [
+    { head: 'Quick' },
+    { label: 'Command Palette', icon: 'i-command', key: kb.palette, run: () => openPalette('commands') },
+    { label: 'Quick Open File', icon: 'i-search', key: kb.files, run: () => ACTIONS.quickOpen() },
+  ];
+  if (TAURI) items.push({ label: 'Open Folder…', icon: 'i-folder', key: kb.open, run: () => openFolder() });
+  items.push({ label: 'Settings', icon: 'i-gear', key: kb.settings, run: () => setScreen('settings') },
+    { sep: true }, { head: 'View' },
+    { label: 'Toggle Sidebar', icon: 'i-sidebar', key: kb.sidebar, check: state.sidebarOpen && !state.zen, run: toggleSidebar },
+    { label: 'Toggle Terminal Panel', icon: 'i-terminal', key: kb.terminal, check: state.panelOpen, run: togglePanel },
+    { label: 'New Terminal', icon: 'i-plus', key: kb.newTerm, run: () => ACTIONS.termNew() },
+    { label: 'Zen Mode', icon: 'i-focus', key: kb.zen, check: state.zen, run: toggleZen },
+    { sep: true }, { head: `Zoom · ${zoomPct}%` },
+    { label: 'Zoom In', icon: 'i-plus', key: kb.zoomIn, run: () => stepZoom(1) },
+    { label: 'Zoom Out', icon: 'i-minus', key: kb.zoomOut, run: () => stepZoom(-1) },
+    { label: 'Reset Zoom', icon: 'i-reset', key: kb.zoomReset, run: () => stepZoom(0) },
+    { sep: true }, { head: 'Color Theme' });
+  THEMES.forEach((t) => items.push({ label: THEME_NAMES[t] || t, theme: t, radio: true, check: state.theme === t, run: () => setTheme(t) }));
+  items.push({ sep: true }, { head: `Font Size · ${state.fs.toFixed(1)}px` },
+    { label: 'Increase Font Size', icon: 'i-plus', run: () => setFontSize(state.fs + 0.5) },
+    { label: 'Decrease Font Size', icon: 'i-minus', run: () => setFontSize(state.fs - 0.5) },
+    { label: 'Reset Font Size', icon: 'i-reset', run: () => setFontSize(13.5) });
+  return items;
+}
+let gearRows = [];
+function closeGearMenu(refocus = true) {
+  if (!gearOpen()) return;
+  gearMenu.classList.remove('open');
+  gearMenu.hidden = true;
+  gearRows = [];
+  gearBtn.classList.remove('menu-open');
+  gearBtn.setAttribute('aria-expanded', 'false');
+  if (refocus) gearBtn.focus();
+}
+function positionGearMenu() {
+  const r = gearBtn.getBoundingClientRect();
+  const w = gearMenu.offsetWidth;
+  const h = gearMenu.offsetHeight;
+  const p = clampPos(r.right + 6, r.bottom - h, w, h, window.innerWidth, window.innerHeight);
+  gearMenu.style.left = `${p.x}px`;
+  gearMenu.style.top = `${p.y}px`;
+}
+function openGearMenu() {
+  closeCtxMenu();
+  gearMenu.textContent = '';
+  gearRows = [];
+  gearItems().forEach((m) => {
+    if (m.sep) { gearMenu.appendChild(el('<div class="ctx-sep" role="separator"></div>')); return; }
+    if (m.head) { const h = el('<div class="gm-head" role="presentation"></div>'); h.textContent = m.head; gearMenu.appendChild(h); return; }
+    const role = m.radio ? 'menuitemradio' : m.check !== undefined ? 'menuitemcheckbox' : 'menuitem';
+    const lead = m.theme ? `<i class="gm-dot" data-pv="${m.theme}"></i>` : `<svg class="icon"><use href="#${m.icon}"/></svg>`;
+    const row = el(`<div class="ctx-item" role="${role}" tabindex="-1">${lead}<span class="ctx-label"></span></div>`);
+    $('.ctx-label', row).textContent = m.label;
+    if (m.key) { const k = el('<span class="kbd"></span>'); k.textContent = m.key; row.appendChild(k); }
+    if (m.check !== undefined) {
+      row.setAttribute('aria-checked', String(!!m.check));
+      row.appendChild(el('<svg class="icon gm-check"><use href="#i-check"/></svg>'));
+    }
+    row.fn = m.run;
+    gearMenu.appendChild(row);
+    gearRows.push(row);
+  });
+  gearMenu.hidden = false;
+  positionGearMenu();
+  gearBtn.classList.add('menu-open');
+  gearBtn.setAttribute('aria-expanded', 'true');
+  requestAnimationFrame(() => gearMenu.classList.add('open'));
+}
+function runGearRow(row) {
+  if (!row?.fn) return;
+  const fn = row.fn;
+  closeGearMenu(true);
+  fn();
+}
+function focusGearRow(i) {
+  if (gearRows.length) gearRows[(i + gearRows.length) % gearRows.length].focus();
+}
+// keyboard-initiated opens (Enter/Space on the focused gear) land on the first row
+function toggleGearMenu(viaKeyboard) {
+  if (gearOpen()) { closeGearMenu(true); return; }
+  openGearMenu();
+  if (viaKeyboard) focusGearRow(0);
+}
+if (gearMenu) {
+  gearMenu.tabIndex = -1;
+  gearMenu.addEventListener('click', (e) => runGearRow(e.target.closest('.ctx-item')));
+  gearMenu.addEventListener('pointermove', (e) => {
+    const row = e.target.closest('.ctx-item');
+    if (row && document.activeElement !== row) row.focus({ preventScroll: true });
+  });
+  // capture phase: while open the menu owns the keyboard
+  window.addEventListener('keydown', (e) => {
+    if (!gearOpen()) return;
+    const i = gearRows.indexOf(document.activeElement);
+    const stop = () => { e.preventDefault(); e.stopPropagation(); };
+    if (e.key === 'Escape' || e.key === 'Tab') { stop(); closeGearMenu(true); return; }
+    if (e.key === 'ArrowDown') { stop(); focusGearRow(i < 0 ? 0 : i + 1); return; }
+    if (e.key === 'ArrowUp') { stop(); focusGearRow(i < 0 ? -1 : i - 1); return; }
+    if (e.key === 'Home') { stop(); focusGearRow(0); return; }
+    if (e.key === 'End') { stop(); focusGearRow(-1); return; }
+    if (e.key === 'Enter' || e.key === ' ') { stop(); if (i >= 0) runGearRow(gearRows[i]); return; }
+    // type-to-jump: next row whose label starts with the typed letter
+    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const c = e.key.toLowerCase();
+      const n = gearRows.length;
+      for (let k = 1; k <= n; k++) {
+        const r = gearRows[(i + k + n) % n];
+        if (r.textContent.trim().toLowerCase().startsWith(c)) { r.focus(); break; }
+      }
+      stop();
+    }
+  }, true);
+  window.addEventListener('pointerdown', (e) => {
+    if (gearOpen() && !gearMenu.contains(e.target) && !gearBtn.contains(e.target)) closeGearMenu(false);
+  }, true);
+  window.addEventListener('blur', () => closeGearMenu(false));
+  window.addEventListener('resize', () => closeGearMenu(false));
+}
 /* ============================================================== rail === */
 
-$$('.rail-btn').forEach((b) => b.addEventListener('click', () => {
+$$('.rail-btn').forEach((b) => b.addEventListener('click', (e) => {
   const v = b.dataset.view;
-  if (v === 'settings') { setScreen(state.screen === 'settings' ? 'editor' : 'settings'); return; }
+  if (v === 'settings') { toggleGearMenu(e.detail === 0); return; }
   if (state.screen !== 'editor' || state.view !== v) { showView(v); return; }
   toggleSidebar(); // clicking the active view toggles the sidebar
 }));
@@ -1086,9 +1934,15 @@ $('.win-controls')?.addEventListener('mousedown', (e) => e.stopPropagation());
 
 try {
   const t = localStorage.getItem('tencode-theme');
-  if (t && ['dark', 'light', 'midnight'].includes(t)) state.theme = t;
+  if (t && THEMES.includes(t)) state.theme = t;
 } catch { /* private mode */ }
 
+try { zoomPct = validZoom(localStorage.getItem(ZOOM_KEY)); } catch { /* private mode */ }
+if (zoomPct !== 100) applyZoom(zoomPct, false);
+try {
+  const f = parseFloat(localStorage.getItem('tencode-fs'));
+  if (Number.isFinite(f) && f >= 11 && f <= 18) setFontSize(f);
+} catch { /* private mode */ }
 if (window.Engine) {
   Engine.onSel = ({ line, col }) => {
     $('#sb-pos span').textContent = `Ln ${line}, Col ${col}`;

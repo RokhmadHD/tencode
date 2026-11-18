@@ -3,7 +3,7 @@
   "productName": "ten-code",
   "version": "0.1.0",
   "identifier": "dev.tensanq.tencode",
-  "build": { "frontendDist": "../" },
+  "build": { "frontendDist": "../web" },
   "app": {
     "withGlobalTauri": true,
     "windows": [

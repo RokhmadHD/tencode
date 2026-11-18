@@ -1,6 +1,9 @@
 # TenCode — Task List
 
-Status (2026-11-17): **Fase 0–3 selesai, Fase 4 tinggal compile di mesin Rust.**
+Status (2026-11-17): **Semua fase selesai; `cargo tauri dev` jalan di PC.**
+Catatan 4.2: fix compile = hapus `pub` dari fungsi `#[tauri::command]`; RAM tinggi karena
+`frontendDist: "../"` menyematkan `target/` → frontend dipindah ke `web/`, `frontendDist: "../web"`.
+Backspace pair-delete (`""`, `()`, `[]`, `{}`) diperbaiki di `web/engine.js`.
 File: `index.html`, `tokens.css`, `layout.css`, `components.css`, `engine.js`, `app.js`,
 `src-tauri/` (Rust backend), `fonts/` (vendored), `README.md`.
 
@@ -70,7 +73,7 @@ File: `index.html`, `tokens.css`, `layout.css`, `components.css`, `engine.js`, `
 - [x] **4.1 Ikon app** — `src-tauri/assets/icons/`: icon.png 1024, 128@2x/128/32 PNG,
       icon.ico (5 ukuran), icon.icns (PIL); desain: kotak rounded #141414 + monogram T
       amber #e8b86d + dash kode teal; `bundle.icon` terpasang di tauri.conf.json
-- [ ] **4.2 `cargo tauri dev` / `cargo tauri build`** — jalankan di mesin dengan Rust:
+- [x] **4.2 `cargo tauri dev` / `cargo tauri build`** — jalankan di mesin dengan Rust:
       `cargo install tauri-cli` (sekali) → `cargo tauri dev` dari root; bundle:
       `cargo tauri build`
       **Status (2026-11-17):** di laptop (RAM 5,8 GB) build di-skip karena OOM berulang —
@@ -83,6 +86,67 @@ File: `index.html`, `tokens.css`, `layout.css`, `components.css`, `engine.js`, `
       semua preventDefault agar webview tidak menelan (Ctrl+P print dsb.)
 - [x] **4.4 README.md** — fitur, layout, cara run, catatan (no bundler, sesi, font)
 
+## Fase 5 — Operasi file di tree
+
+- [x] **5.1 Operasi file** — New File/Folder, Rename (F2), Duplicate, Delete (Del, Trash lewat crate
+      `trash`, konfirmasi kedua sebelum hapus permanen), Copy Path / Relative Path, Reveal in
+      File Manager. Lewat context menu `#ctx-menu`, palette (grup File), dan shortcut.
+      Spec: `.kiro/specs/file-operations/`.
+- [x] **5.2 Backend aman** — root disimpan di `WorkspaceRoot` (`set_root`/`open_folder` mengembalikan
+      path kanonik); `resolve_entry`/`resolve_parent_dir` mengunci semua path ke root, menolak root
+      itu sendiri, `..`, dan symlink keluar; tanpa menimpa; 16 unit test (`cargo test --lib`).
+- [x] **5.3 Tree & engine** — `reloadBranch` hanya memperbarui satu cabang (tanpa `renderTree`),
+      `.active`/`.sel` dipulihkan lewat `restoreTreeMarks()`; `Engine.saveAll()/saveMany()` mengembalikan
+      promise; `Engine.rekey/closeUnder`; hapus tab terakhir tetap di layar editor (`.no-buffer`).
+- [x] **5.4 Themes** — 8 tema: Dark, Light, Midnight + Nord, Rose, Forest, Graphite, Dawn (terang).
+      Semua token di `tokens.css`; daftar id di `THEMES` (`app.js`), id tersimpan yang tidak dikenal
+      jatuh ke `dark`. Swatch kartu Settings memakai variabel tema lewat `[data-pv="<id>"]` (selector
+      yang sama dengan `[data-theme]`), jadi tidak ada warna hardcode di CSS lain. Grid 4 kolom.
+- [x] **5.6 Gear menu** — ikon Settings di rail membuka popup `#gear-menu` (memakai gaya `.ctx-item`/
+      `.ctx-sep`, `aria-haspopup/expanded`, role menu/menuitem/menuitemcheckbox/menuitemradio) di kanan
+      atas tombol, di-clamp ke viewport (`clampPos`), scroll bila jendela pendek. Isi: Quick (Command
+      Palette, Quick Open, Open Folder hanya Tauri, Settings), View (Sidebar/Terminal/Zen dengan centang),
+      Color Theme (8 radio, titik aksen via `data-pv`), Font Size (+/−/reset lewat `setFontSize`, 11–18px,
+      dipakai juga oleh stepper Settings; belum tersimpan antar sesi). Chip dari tabel `KB`. Tutup:
+      Esc/Tab/klik luar/blur/resize/pilih item; fokus kembali ke gear. Gear hanya `.active` bila layar
+      Settings terbuka; saat menu terbuka memakai `.menu-open`. Item "Keyboard Shortcuts" dilewati
+      (belum ada daftar shortcut di Settings). Belum diverifikasi di browser.
+- [x] **5.7 Zoom UI + font editor** — Ctrl+=/Ctrl++/Ctrl+NumpadAdd zoom in, Ctrl+-/NumpadSubtract
+      zoom out, Ctrl+0/Numpad0 reset; langkah 70–200% (`ZOOM_STEPS`), tersimpan di `tencode-zoom`
+      (nilai tidak valid jatuh ke 100). Listener keydown fase capture di window (`stopImmediatePropagation`,
+      jadi editor/find/palette tidak ikut menangani). Tauri: `getCurrentWebview().setZoom` (izin
+      `core:webview:allow-set-webview-zoom`, `cargo check` lolos); browser: CSS `zoom` di `<html>`.
+      Hint `Zoom N%` (`#zoom-hint`, ~1 dtk). Ctrl+wheel di `#editor-surface` mengubah font editor ±1px
+      (`setFontSize`, kini tersimpan di `tencode-fs`); wheel Ctrl di tempat lain hanya diblok. Palette
+      "View: Zoom In/Out/Reset Zoom" + grup Zoom di gear menu. Belum diverifikasi di browser/Tauri GUI.
+- [x] **5.5 Find/Replace di file** — widget mengambang `#find-widget` (index.html), bagian `find` di
+      `engine.js` (fungsi murni `fFind/fExpand/fReplaceLines` di antara penanda `find:pure`). Ctrl+F
+      cari, Ctrl+H ganti, Enter/F3 berikutnya, Shift+Enter/Shift+F3 sebelumnya, Alt+C/W/R toggle,
+      Esc tutup. Pencarian per baris (tanpa match multi-baris), highlight digambar di `.find-layer`
+      (hanya baris terlihat), hitung ulang debounce 100 ms, batas 10.000 match (`10000+`). Replace All =
+      satu langkah undo, regex mendukung `$1`; file read-only (>10.000 baris) menolak Replace.
+      Ctrl+Shift+F tetap Search proyek.
+      Kontras tiap tema (text, text-muted, accent, syntax) diperiksa ≥ 4.5:1 terhadap `--bg-editor`.
+- [x] **5.5 Ikon aksi per baris** — saat hover/fokus/terseleksi, baris tree menampilkan ikon (folder: New File,
+      New Folder, Rename, Delete; file: Rename, Delete; root: hanya New). Satu listener capture di `.tree`
+      (`data-act`) memakai ulang `FILE_ACTIONS`; tidak dirender di mock browser; tersembunyi saat input inline aktif.
+- [x] **5.6 Perintah baris** — Ctrl+/ (komentar per bahasa), Shift+Alt+↑/↓ duplikat, Alt+↑/↓ pindah,
+      Ctrl+Shift+K hapus, Ctrl+Enter / Ctrl+Shift+Enter sisip baris, Ctrl+L pilih baris; masuk palette
+      (grup Edit). Satu undo per aksi, diblokir di buffer read-only. Diuji lewat stub DOM di Node (34 cek).
+- [x] **5.7 Syntax highlighting multi-bahasa** — blok `extra languages` di `engine.js`: JS/TS, Python, HTML
+      (+`<script>`/`<style>`), CSS, Shell/.env, YAML, Go, C/C++, Java, SQL, Dockerfile, Makefile, .gitignore
+      (Cargo.lock → toml). Satu pass per baris, state multi-baris di objek `st` (komentar blok, template
+      literal `${}` bersarang, triple-quote, heredoc, block scalar YAML); baris > 2.000 karakter hanya 2.000
+      pertama yang di-tokenize. Class token lama saja. `Engine.detectLang(name)` / `Engine.langLabel(name)`
+      dipakai `app.js` (`langFor`, label status bar); indent 2 untuk js/ts/json/html/css/yaml; tabel `COMMENTS`
+      untuk Ctrl+/ (regex penutup kini di-escape, `*/` aman). Sampel: `~/Desktop/projects/test/samples/`.
+      Tanpa deteksi shebang. Uji Node (`/tmp/langtest.js`): semua lulus; 2.000 baris ≤ 16 ms per bahasa.
+- [ ] **5.4 Verifikasi manual** — belum dijalankan di `cargo tauri dev`: Trash asli, Reveal, `confirm` native.
+      Hasil otomatis: `cargo check` bersih, `cargo test` 16 lulus, `node --check` OK, uji headless
+      dengan stub Tauri 43 lulus, tanpa error konsol.
+      Sisa: race check-lalu-rename di `rename_in` (jendela kecil, di luar requirement);
+      requirements 2.3 (dirty tetap) perlu disesuaikan karena rename menyimpan dulu.
+
 ---
 
 ### Catatan teknis penting (dari verifikasi engine)
@@ -93,3 +157,13 @@ File: `index.html`, `tokens.css`, `layout.css`, `components.css`, `engine.js`, `
   menguji interaksi editor lewat automation.
 - Zen mode & Ctrl+Shift+Z: redo menang saat editor fokus (engine stopPropagation);
   zen tetap via palette / Alt+4 / klik di luar editor.
+- File ops: rename menyimpan dulu buffer dirty di bawah path itu (`Engine.saveMany`), jadi tab yang
+  di-rename kembali bersih (isi dan kursor tetap). Crate `trash` tertaut ke 5.4.0 (`"5.3"` semver).
+- Sub-folder di tree dibuat tanpa `.open`; "sudah dimuat" = `treeCache.has(path)`.
+---
+## Fase 6 — Terminal
+- [x] **6.1 Backend PTY** — `portable-pty` 0.9 (+ `libc` unix). Command `term_spawn/write/resize/kill/ack/kill_all` (async, tanpa `pub`), event `term://data`/`term://exit`, 4 thread std per sesi, coalesce ≤ 8 ms / 32 KiB, UTF-8 carry, window ack 512 KiB, cap 8 sesi, kill semua saat window destroy / app exit. Helper di `term_util.rs`.
+- [x] **6.2 xterm vendored** — `web/vendor/xterm/` (5.5.0 + addon-fit 0.10.0); web-links tidak dipakai (tanpa plugin opener).
+- [x] **6.3 UI** — tab terminal di panel bawah (+ / x / label `zsh 1`), empty state, exit notice, tema 16 warna ANSI di 8 tema (`tokens.css`; kontras ≥ 4.5 diperiksa `tools/contrast.js`; nilai di-tuning otomatis: light/dawn bright-* digelapkan, nord/rose bright-black dicerahkan), passthrough tombol, copy/paste, palette + gear menu, mock browser tetap.
+- Hasil otomatis: `cargo check` bersih; `cargo test --lib` 31 lulus (3 uji PTY nyata); `node tools/termtest.js` 8 grup; e2e Playwright dengan backend tiruan: 36 cek lulus, tanpa error konsol, flood 4,5 MB / 100k baris ≈ 1,4 s UI tetap responsif.
+- [ ] **6.4 Verifikasi GUI** — belum dijalankan di `cargo tauri dev`: nama event `term://data` diterima Tauri, shell asli, clipboard WebKitGTK, zoom, window close tanpa shell yatim, Windows/macOS.

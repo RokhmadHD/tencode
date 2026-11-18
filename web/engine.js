@@ -14,6 +14,8 @@
      Engine.open(id, name, lang, text, caret)   ← invoke('read_file')
      Engine.save() / Engine.saveAll()           → invoke('write_file', ...)
      Engine.setPath(id, path)                   ← Save As result for untitled buffers
+     Engine.rekey(oldId, newId)                 ← rename in the file tree (keeps buffer state)
+     Engine.closeUnder(path) / saveMany(path)   ← delete / save-before-rename in the file tree
      Engine.reveal(line, col)                   ← search results / goto
 
    and the hidden textarea keeps receiving keyboard input as usual.
@@ -30,6 +32,7 @@
 
   const PAIRS  = { '(': ')', '[': ']', '{': '}' };
   const CLOSER = { ')': '(', ']': '[', '}': '{' };
+  const QUOTES = new Set(['"', "'", '`']);
   const IS_WORD = (c) => /[A-Za-z0-9_]/.test(c);
 
   // big-file guard — the per-line guide gradient and bracket scanning are the
@@ -348,6 +351,657 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     return out;
   }
 
+  /* ===== extra languages (BEGIN) =====
+     Hand-written, single pass per line; multi-line state carries in `st`
+     (same idea as inBlock/inStr in tokenizeRust). Lines > LINE_CAP chars:
+     first LINE_CAP are tokenized, the rest is emitted as one plain token. */
+  const LINE_CAP = 2000;
+  const mkTok = (scan, init) => (lines) => {
+    const st = init(), out = [];
+    for (const s of lines) {
+      const toks = [];
+      const push = (cls, text) => { if (text) toks.push({ cls, text }); };
+      if (s.length > LINE_CAP) { scan(s.slice(0, LINE_CAP), st, push); push('', s.slice(LINE_CAP)); }
+      else scan(s, st, push);
+      out.push(toks);
+    }
+    return out;
+  };
+  const setOf = (s) => new Set(s.split(' '));
+  const R_ID = /[A-Za-z_$][\w$]*/y;
+  const R_NUM = /0[xX][0-9a-fA-F_]+[nlLuU]*|0[bB][01_]+[nlLuU]*|0[oO][0-7_]+n?|(?:\d[\d_]*\.?[\d_]*|\.\d[\d_]*)(?:[eE][+-]?\d+)?[nfFdDlLuUjJ]*/y;
+  const mt = (re, s, i) => { re.lastIndex = i; return re.exec(s); };
+  const isDigit = (c) => c >= '0' && c <= '9';
+  const wsEnd = (s, i) => { let j = i; while (j < s.length && (s[j] === ' ' || s[j] === '\t')) j++; return j; };
+  const nextCh = (s, i) => s[wsEnd(s, i)] || '';
+  // index of closing quote q (backslash escapes), or -1
+  const qEnd = (s, i, q) => { for (let j = i + 1; j < s.length; j++) { if (s[j] === '\\') j++; else if (s[j] === q) return j; } return -1; };
+  const isUp = (w) => w[0] >= 'A' && w[0] <= 'Z';
+
+  /* --- C-like family: js ts go c cpp java --- */
+  const JS_KW = setOf('async await break case catch class const continue debugger default delete do else export extends false finally for from function if import in instanceof let new null of return static super switch this throw true try typeof undefined var void while with yield get set');
+  const TS_KW = setOf([...JS_KW].join(' ') + ' abstract as declare enum implements interface is keyof namespace override private protected public readonly satisfies type unique infer module');
+  const TS_TYPES = setOf('string number boolean any void never unknown object symbol bigint');
+  const GO_KW = setOf('break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var true false nil iota');
+  const GO_TYPES = setOf('string int int8 int16 int32 int64 uint uint8 uint16 uint32 uint64 uintptr byte rune float32 float64 complex64 complex128 bool error any');
+  const C_KW = setOf('auto break case const continue default do else enum extern for goto if inline register restrict return sizeof static struct switch typedef union volatile while true false NULL nullptr');
+  const C_TYPES = setOf('int char short long float double void signed unsigned size_t ssize_t bool uint8_t uint16_t uint32_t uint64_t int8_t int16_t int32_t int64_t FILE');
+  const CPP_KW = setOf([...C_KW].join(' ') + ' alignas alignof and catch class concept constexpr consteval constinit decltype delete explicit export friend mutable namespace new noexcept not operator or override private protected public requires static_assert template this throw try typename using virtual final');
+  const CPP_TYPES = setOf([...C_TYPES].join(' ') + ' string wchar_t auto');
+  const JAVA_KW = setOf('abstract assert break case catch class continue default do else enum extends final finally for if implements import instanceof interface native new package private protected public return static strictfp super switch synchronized this throw throws transient try volatile while true false null var record sealed permits yield');
+  const JAVA_TYPES = setOf('int long short byte float double boolean char void String Object');
+  const REGEX_KW = setOf('return typeof case in of delete void throw yield await instanceof do else');
+  const TYPE_AFTER = setOf('class interface enum extends implements new struct namespace type');
+
+  function mkCLike(cfg) {
+    // template text: returns the new index; st.tpl stays true when unterminated
+    const tplBody = (s, i, st, push) => {
+      const n = s.length;
+      for (let j = i; j < n; j++) {
+        const ch = s[j];
+        if (ch === '\\') { j++; continue; }
+        if (ch === '`') { push('tk-str', s.slice(i, j + 1)); st.tpl = false; return j + 1; }
+        if (ch === '$' && s[j + 1] === '{') {
+          push('tk-str', s.slice(i, j)); push('tk-p', '${');
+          st.stack.push(0); st.tpl = false; return j + 2;
+        }
+      }
+      push('tk-str', s.slice(i)); return n;
+    };
+    return function scan(s, st, push) {
+      const n = s.length;
+      let i = 0;
+      if (st.blk) {
+        const e = s.indexOf('*/');
+        if (e < 0) { push('tk-com', s); return; }
+        push('tk-com', s.slice(0, e + 2)); i = e + 2; st.blk = false;
+      } else if (st.raw) {
+        const e = s.indexOf(st.raw);
+        if (e < 0) { push('tk-str', s); return; }
+        push('tk-str', s.slice(0, e + st.raw.length)); i = e + st.raw.length; st.raw = null;
+      } else if (st.tpl) i = tplBody(s, 0, st, push);
+      const lead = i === 0 ? wsEnd(s, 0) : -1;
+      let prev = '', pw = '';
+      while (i < n) {
+        const c = s[i];
+        if (c === ' ' || c === '\t') { const j = wsEnd(s, i); push('', s.slice(i, j)); i = j; continue; }
+        if (c === '/') {
+          if (s[i + 1] === '/') { push('tk-com', s.slice(i)); return; }
+          if (s[i + 1] === '*') {
+            const e = s.indexOf('*/', i + 2);
+            if (e < 0) { push('tk-com', s.slice(i)); st.blk = true; return; }
+            push('tk-com', s.slice(i, e + 2)); i = e + 2; continue;
+          }
+          if (cfg.regex && (prev === '' || '(,=:[!&|?{};+-*%<>~^'.includes(prev) || (prev === 'k' && REGEX_KW.has(pw)))) {
+            let j = i + 1, cls = false;
+            for (; j < n; j++) {
+              const ch = s[j];
+              if (ch === '\\') j++;
+              else if (ch === '[') cls = true;
+              else if (ch === ']') cls = false;
+              else if (ch === '/' && !cls) break;
+            }
+            if (j < n) {
+              j++; while (j < n && /[a-z]/.test(s[j])) j++;
+              push('tk-str', s.slice(i, j)); i = j; prev = 'n'; continue;
+            }
+          }
+        }
+        if (c === '#' && cfg.pp && i === lead) {
+          const m = mt(/#[ \t]*\w*/y, s, i);
+          push('tk-attr', m[0]); i += m[0].length;
+          const inc = mt(/[ \t]*<[^>\n]*>/y, s, i);
+          if (inc && /include/.test(m[0])) { push('', inc[0].slice(0, inc[0].indexOf('<'))); push('tk-str', inc[0].slice(inc[0].indexOf('<'))); i += inc[0].length; }
+          continue;
+        }
+        if (c === '"' || c === "'") {
+          if (cfg.tb && c === '"' && s.startsWith('"""', i)) {
+            const e = s.indexOf('"""', i + 3);
+            if (e < 0) { push('tk-str', s.slice(i)); st.raw = '"""'; return; }
+            push('tk-str', s.slice(i, e + 3)); i = e + 3; prev = 'n'; continue;
+          }
+          const e = qEnd(s, i, c);
+          if (e < 0) { push('tk-str', s.slice(i)); return; }
+          push('tk-str', s.slice(i, e + 1)); i = e + 1; prev = 'n'; continue;
+        }
+        if (c === '`') {
+          if (cfg.tpl) { push('tk-str', '`'); st.tpl = true; i = tplBody(s, i + 1, st, push); prev = 'n'; continue; }
+          if (cfg.rawTick) {
+            const e = s.indexOf('`', i + 1);
+            if (e < 0) { push('tk-str', s.slice(i)); st.raw = '`'; return; }
+            push('tk-str', s.slice(i, e + 1)); i = e + 1; prev = 'n'; continue;
+          }
+        }
+        if (cfg.tpl && st.stack.length) {
+          if (c === '{') { st.stack[st.stack.length - 1]++; push('tk-p', c); i++; prev = c; continue; }
+          if (c === '}') {
+            const top = st.stack.length - 1;
+            if (st.stack[top] === 0) { st.stack.pop(); push('tk-p', c); st.tpl = true; i = tplBody(s, i + 1, st, push); prev = 'n'; continue; }
+            st.stack[top]--; push('tk-p', c); i++; prev = c; continue;
+          }
+        }
+        if (c === '@' && cfg.at) {
+          const m = mt(/@[A-Za-z_$][\w$.]*/y, s, i);
+          if (m) { push('tk-attr', m[0]); i += m[0].length; prev = 'n'; continue; }
+        }
+        if (isDigit(c) || (c === '.' && isDigit(s[i + 1] || ''))) {
+          const m = mt(R_NUM, s, i);
+          push('tk-num', m[0]); i += m[0].length; prev = 'n'; continue;
+        }
+        const m = mt(R_ID, s, i);
+        if (m) {
+          const w = m[0]; i += w.length;
+          const nx = nextCh(s, i);
+          const member = prev === '.';
+          if (!member && cfg.kw.has(w)) { push('tk-kw', w); prev = 'k'; }
+          else if (!member && cfg.fnKw && pw === cfg.fnKw) { push('tk-fn', w); prev = 'w'; }
+          else if (!member && TYPE_AFTER.has(pw) && cfg.kw.has(pw)) { push('tk-type', w); prev = 'w'; }
+          else if (nx === '(') { push('tk-fn', w); prev = 'w'; }
+          else if (cfg.types.has(w)) { push('tk-type', w); prev = 'w'; }
+          else if (isUp(w) && !(w.length > 1 && /^[A-Z0-9_]+$/.test(w))) { push('tk-type', w); prev = 'w'; }
+          else { push('', w); prev = 'w'; }
+          pw = w; continue;
+        }
+        push('tk-p', c); i++; prev = c;
+      }
+    };
+  }
+  const cInit = () => ({ blk: false, raw: null, tpl: false, stack: [] });
+  const scanJs = mkCLike({ kw: JS_KW, types: new Set(), fnKw: 'function', tpl: true, regex: true });
+  const scanTs = mkCLike({ kw: TS_KW, types: TS_TYPES, fnKw: 'function', tpl: true, regex: true, at: true });
+  const scanGo = mkCLike({ kw: GO_KW, types: GO_TYPES, fnKw: 'func', rawTick: true });
+  const scanC = mkCLike({ kw: C_KW, types: C_TYPES, fnKw: '', pp: true });
+  const scanCpp = mkCLike({ kw: CPP_KW, types: CPP_TYPES, fnKw: '', pp: true });
+  const scanJava = mkCLike({ kw: JAVA_KW, types: JAVA_TYPES, fnKw: '', at: true, tb: true });
+
+  /* --- Python --- */
+  const PY_KW = setOf('and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield True False None');
+  const PY_TY = setOf('int str float list dict set tuple bool bytes object frozenset complex bytearray Exception');
+  function pyStr(push, text, f) {
+    if (!f) { push('tk-str', text); return; }
+    const re = /\{\{|\{[^{}\n]*\}/g;
+    let last = 0, m;
+    while ((m = re.exec(text))) {
+      if (m[0] === '{{') continue;
+      push('tk-str', text.slice(last, m.index)); push('tk-p', '{');
+      push('', m[0].slice(1, -1)); push('tk-p', '}');
+      last = re.lastIndex;
+    }
+    push('tk-str', text.slice(last));
+  }
+  const pyEnd = (s, from, t) => { for (let j = from; j < s.length; j++) { if (s[j] === '\\') j++; else if (s.startsWith(t, j)) return j; } return -1; };
+  function scanPy(s, st, push) {
+    const n = s.length;
+    let i = 0;
+    if (st.tq) {
+      const e = pyEnd(s, 0, st.tq);
+      if (e < 0) { pyStr(push, s, st.f); return; }
+      pyStr(push, s.slice(0, e + 3), st.f); i = e + 3; st.tq = null;
+    }
+    const lead = i === 0 ? wsEnd(s, 0) : -1;
+    let prev = '', pw = '';
+    while (i < n) {
+      const c = s[i];
+      if (c === ' ' || c === '\t') { const j = wsEnd(s, i); push('', s.slice(i, j)); i = j; continue; }
+      if (c === '#') { push('tk-com', s.slice(i)); return; }
+      if (c === '@' && i === lead) {
+        const m = mt(/@[\w.]+/y, s, i);
+        if (m) { push('tk-attr', m[0]); i += m[0].length; continue; }
+      }
+      const pm = (c === '"' || c === "'") ? null : (/[rRbBuUfF]/.test(c) ? mt(/[rRbBuUfF]{1,2}(?=["'])/y, s, i) : null);
+      if (c === '"' || c === "'" || pm) {
+        const pre = pm ? pm[0] : '';
+        const q = i + pre.length, qc = s[q], f = /[fF]/.test(pre);
+        if (s.startsWith(qc + qc + qc, q)) {
+          const t = qc + qc + qc;
+          const e = pyEnd(s, q + 3, t);
+          if (e < 0) { pyStr(push, s.slice(i), f); st.tq = t; st.f = f; return; }
+          pyStr(push, s.slice(i, e + 3), f); i = e + 3;
+        } else {
+          const e = qEnd(s, q, qc);
+          if (e < 0) { pyStr(push, s.slice(i), f); return; }
+          pyStr(push, s.slice(i, e + 1), f); i = e + 1;
+        }
+        prev = 'n'; continue;
+      }
+      if (isDigit(c) || (c === '.' && isDigit(s[i + 1] || ''))) {
+        const m = mt(R_NUM, s, i); push('tk-num', m[0]); i += m[0].length; prev = 'n'; continue;
+      }
+      const m = mt(R_ID, s, i);
+      if (m) {
+        const w = m[0]; i += w.length;
+        const nx = nextCh(s, i), member = prev === '.';
+        if (!member && PY_KW.has(w)) push('tk-kw', w);
+        else if (pw === 'def') push('tk-fn', w);
+        else if (pw === 'class') push('tk-type', w);
+        else if (w === 'self' || w === 'cls') push('tk-life', w);
+        else if (nx === '(') push('tk-fn', w);
+        else if (!member && PY_TY.has(w)) push('tk-type', w);
+        else if (isUp(w) && !(w.length > 1 && /^[A-Z0-9_]+$/.test(w))) push('tk-type', w);
+        else push('', w);
+        prev = 'w'; pw = w; continue;
+      }
+      push('tk-p', c); i++; prev = c;
+    }
+  }
+
+  /* --- CSS --- */
+  const R_CSSID = /-*[A-Za-z_][\w-]*/y;
+  const R_CSSNUM = /[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?(?:%|[A-Za-z]+)?/y;
+  function scanCss(s, st, push) {
+    const n = s.length;
+    let i = 0;
+    if (st.blk) {
+      const e = s.indexOf('*/');
+      if (e < 0) { push('tk-com', s); return; }
+      push('tk-com', s.slice(0, e + 2)); i = e + 2; st.blk = false;
+    }
+    while (i < n) {
+      const c = s[i];
+      if (c === ' ' || c === '\t') { const j = wsEnd(s, i); push('', s.slice(i, j)); i = j; continue; }
+      if (c === '/' && s[i + 1] === '*') {
+        const e = s.indexOf('*/', i + 2);
+        if (e < 0) { push('tk-com', s.slice(i)); st.blk = true; return; }
+        push('tk-com', s.slice(i, e + 2)); i = e + 2; continue;
+      }
+      if (c === '"' || c === "'") {
+        const e = qEnd(s, i, c);
+        if (e < 0) { push('tk-str', s.slice(i)); return; }
+        push('tk-str', s.slice(i, e + 1)); i = e + 1; continue;
+      }
+      if (c === '{') { st.stack.push(st.nest ? 'n' : 'd'); st.nest = false; st.val = false; st.paren = 0; push('tk-p', c); i++; continue; }
+      if (c === '}') { st.stack.pop(); st.val = false; st.paren = 0; push('tk-p', c); i++; continue; }
+      if (c === ';') { st.val = false; st.nest = false; push('tk-p', c); i++; continue; }
+      if (c === '@') {
+        const m = mt(/@[\w-]+/y, s, i);
+        if (m) { st.nest = /^@(media|supports|layer|container|document|scope|starting-style)$/.test(m[0]); push('tk-attr', m[0]); i += m[0].length; continue; }
+      }
+      const decl = st.stack.length > 0 && st.stack[st.stack.length - 1] === 'd';
+      if (decl) {
+        if (c === ':' && !st.val && st.paren === 0) { st.val = true; push('tk-p', c); i++; continue; }
+        if (c === '#') {
+          const m = mt(/#[0-9a-fA-F]+/y, s, i);
+          if (m) { push('tk-num', m[0]); i += m[0].length; continue; }
+        }
+        if (isDigit(c) || ((c === '.' || c === '-' || c === '+') && (isDigit(s[i + 1] || '') || (s[i + 1] === '.' && isDigit(s[i + 2] || ''))))) {
+          const m = mt(R_CSSNUM, s, i);
+          if (m) { push('tk-num', m[0]); i += m[0].length; continue; }
+        }
+        if (c === '!') {
+          const m = mt(/!\s*important/y, s, i);
+          if (m) { push('tk-kw', m[0]); i += m[0].length; continue; }
+        }
+        const m = mt(R_CSSID, s, i);
+        if (m) {
+          const w = m[0]; i += w.length;
+          const nx = nextCh(s, i);
+          if (!st.val) push(nx === ':' ? (w.startsWith('--') ? 'tk-life' : 'tk-type') : '', w);
+          else if (w.startsWith('--')) push('tk-life', w);
+          else if (w === 'url' && s[i] === '(' && s[i + 1] !== '"' && s[i + 1] !== "'") {
+            push('tk-fn', w); push('tk-p', '(');
+            const e = s.indexOf(')', i + 1);
+            const stop = e < 0 ? n : e;
+            push('tk-str', s.slice(i + 1, stop)); i = stop;
+          } else push(nx === '(' ? 'tk-fn' : '', w);
+          continue;
+        }
+        if (c === '(') st.paren++; else if (c === ')' && st.paren > 0) st.paren--;
+        push('tk-p', c); i++; continue;
+      }
+      // selector / at-rule prelude
+      if ((c === '.' || c === '#') && s[i + 1] !== undefined) {
+        const m = mt(/-*[A-Za-z_][\w-]*/y, s, i + 1);
+        if (m) { push(c === '.' ? 'tk-type' : 'tk-fn', c + m[0]); i += 1 + m[0].length; continue; }
+      }
+      if (c === ':') {
+        const m = mt(/::?-*[A-Za-z_][\w-]*/y, s, i);
+        if (m) { push('tk-life', m[0]); i += m[0].length; continue; }
+      }
+      if (c === '[') {
+        const e = s.indexOf(']', i);
+        const stop = e < 0 ? n : e + 1;
+        push('tk-attr', s.slice(i, stop)); i = stop; continue;
+      }
+      if (isDigit(c) || (c === '.' && isDigit(s[i + 1] || ''))) {
+        const m = mt(R_CSSNUM, s, i); push('tk-num', m[0]); i += m[0].length; continue;
+      }
+      const m = mt(R_CSSID, s, i);
+      if (m) { push(m[0].startsWith('--') ? 'tk-life' : 'tk-kw', m[0]); i += m[0].length; continue; }
+      push('tk-p', c); i++;
+    }
+  }
+  const cssInit = () => ({ blk: false, stack: [], nest: false, val: false, paren: 0 });
+
+  /* --- HTML (+ embedded <script>/<style>, best effort) --- */
+  const jsScanFn = scanJs;
+  function scanHtml(s, st, push) {
+    const n = s.length;
+    let i = 0;
+    while (i < n) {
+      if (st.com) {
+        const e = s.indexOf('-->', i);
+        if (e < 0) { push('tk-com', s.slice(i)); return; }
+        push('tk-com', s.slice(i, e + 3)); i = e + 3; st.com = false; continue;
+      }
+      if (st.q) {
+        const e = s.indexOf(st.q, i);
+        if (e < 0) { push('tk-str', s.slice(i)); return; }
+        push('tk-str', s.slice(i, e + 1)); i = e + 1; st.q = null; continue;
+      }
+      if (st.inTag) {
+        const c = s[i];
+        if (c === ' ' || c === '\t') { const j = wsEnd(s, i); push('', s.slice(i, j)); i = j; continue; }
+        if (c === '>') {
+          push('tk-p', c); i++; st.inTag = false;
+          if (!st.closing && !st.selfc && (st.name === 'script' || st.name === 'style')) st.raw = st.name;
+          continue;
+        }
+        if (c === '/' && s[i + 1] === '>') { push('tk-p', '/>'); i += 2; st.inTag = false; continue; }
+        if (c === '"' || c === "'") {
+          const e = s.indexOf(c, i + 1);
+          if (e < 0) { push('tk-str', s.slice(i)); st.q = c; return; }
+          push('tk-str', s.slice(i, e + 1)); i = e + 1; continue;
+        }
+        if (c === '=') { push('tk-p', c); i++; continue; }
+        const m = mt(/[^\s=>\/"']+/y, s, i);
+        if (m) { push('tk-type', m[0]); i += m[0].length; } else { push('tk-p', c); i++; }
+        continue;
+      }
+      if (st.raw) {
+        const e = s.toLowerCase().indexOf('</' + st.raw, i);
+        const stop = e < 0 ? n : e;
+        if (stop > i) {
+          const seg = s.slice(i, stop);
+          if (st.raw === 'script') jsScanFn(seg, st.js, push); else scanCss(seg, st.css, push);
+        }
+        if (e < 0) return;
+        i = e; st.raw = null; continue;
+      }
+      const lt = s.indexOf('<', i);
+      if (lt < 0) { push('', s.slice(i)); return; }
+      if (lt > i) push('', s.slice(i, lt));
+      i = lt;
+      if (s.startsWith('<!--', i)) { push('tk-com', '<!--'); st.com = true; i += 4; continue; }
+      if (s[i + 1] === '!') {
+        const e = s.indexOf('>', i);
+        const stop = e < 0 ? n : e + 1;
+        push('tk-kw', s.slice(i, stop)); i = stop; continue;
+      }
+      const m = mt(/<(\/?)([A-Za-z][\w:-]*)/y, s, i);
+      if (m) {
+        push('tk-p', '<' + m[1]); push('tk-kw', m[2]);
+        st.name = m[2].toLowerCase(); st.closing = !!m[1]; st.selfc = false; st.inTag = true;
+        i += m[0].length; continue;
+      }
+      push('tk-p', '<'); i++;
+    }
+  }
+  const htmlInit = () => ({ com: false, q: null, inTag: false, closing: false, selfc: false, name: '', raw: null, js: cInit(), css: cssInit() });
+
+  /* --- Shell / Dockerfile / Makefile (+ .env) --- */
+  const SH_KW = setOf('if then else elif fi for while until do done case esac in function select time export local declare readonly return exit break continue source alias unset set shift trap eval exec');
+  const SH_CMD_KW = setOf('if then else elif do while until time export local declare readonly');
+  const DOCKER_KW = setOf('FROM RUN CMD LABEL EXPOSE ENV ADD COPY ENTRYPOINT VOLUME USER WORKDIR ARG ONBUILD STOPSIGNAL HEALTHCHECK SHELL MAINTAINER AS');
+  const MAKE_KW = /^(ifeq|ifneq|ifdef|ifndef|else|endif|include|-include|sinclude|define|endef|export|unexport|override|vpath)\b/;
+  const R_SHVAR = /\$(?:\{[^}]*\}|[A-Za-z_]\w*|[0-9@#?$!*-])/y;
+  const R_MKVAR = /\$(?:\([^)]*\)|\{[^}]*\}|[@<^?*%+]|[A-Za-z])/y;
+  function mkShell(mode) {
+    const R_VAR = mode === 'make' ? R_MKVAR : R_SHVAR;
+    // string body from `from`; `start` = where the emitted piece begins
+    const shStr = (s, start, from, q, st, push) => {
+      const n = s.length;
+      let j = from, st0 = start;
+      while (j < n) {
+        const ch = s[j];
+        if (q === '"' && ch === '\\') { j += 2; continue; }
+        if (ch === q) { push('tk-str', s.slice(st0, j + 1)); st.q = null; return j + 1; }
+        if (q === '"' && ch === '$') {
+          const m = mt(R_VAR, s, j);
+          if (m) { push('tk-str', s.slice(st0, j)); push('tk-life', m[0]); j += m[0].length; st0 = j; continue; }
+        }
+        j++;
+      }
+      push('tk-str', s.slice(st0)); st.q = q; return n;
+    };
+    return function scan(s, st, push) {
+      const n = s.length;
+      let i = 0, cmd = true, lead = true;
+      if (st.hd !== null) {
+        push('tk-str', s);
+        if ((st.hdTab ? s.replace(/^\t+/, '') : s) === st.hd) st.hd = null;
+        return;
+      }
+      if (st.q) { i = shStr(s, 0, 0, st.q, st, push); lead = false; }
+      else if (mode === 'make' && s[0] !== '\t') {
+        const kw = MAKE_KW.exec(s);
+        if (kw) { push('tk-kw', kw[0]); i = kw[0].length; cmd = false; }
+        else {
+          const as = mt(/([A-Za-z_][\w.]*)([ \t]*)([:?+]?=)/y, s, 0);
+          if (as) { push('tk-type', as[1]); push('', as[2]); push('tk-p', as[3]); i = as[0].length; cmd = false; }
+          else {
+            const tg = mt(/([\w.\/%$()-]+(?:[ \t]+[\w.\/%$()-]+)*)([ \t]*):(?!=)/y, s, 0);
+            if (tg) { push('tk-type', tg[1]); push('', tg[2]); push('tk-p', ':'); i = tg[0].length; cmd = false; }
+          }
+        }
+      }
+      while (i < n) {
+        const c = s[i];
+        if (c === ' ' || c === '\t') { const j = wsEnd(s, i); push('', s.slice(i, j)); i = j; continue; }
+        if (c === '#' && (i === 0 || s[i - 1] === ' ' || s[i - 1] === '\t')) { push('tk-com', s.slice(i)); return; }
+        if (c === '"' || c === "'") { i = shStr(s, i, i + 1, c, st, push); lead = false; cmd = false; continue; }
+        if (c === '$') {
+          const m = mt(R_VAR, s, i);
+          if (m) { push('tk-life', m[0]); i += m[0].length; lead = false; cmd = false; continue; }
+          if (mode !== 'make' && s[i + 1] === '(') { push('tk-p', '$('); i += 2; cmd = true; lead = false; continue; }
+        }
+        if (c === '<' && s[i + 1] === '<' && s[i + 2] !== '<' && mode === 'sh') {
+          const m = mt(/<<(-?)[ \t]*(["']?)([A-Za-z_]\w*)\2/y, s, i);
+          if (m) { push('tk-p', m[0]); st.hd = m[3]; st.hdTab = !!m[1]; i += m[0].length; lead = false; continue; }
+        }
+        if ('|&;(){}[]<>='.includes(c) || c === '`') {
+          push('tk-p', c); i++; lead = false;
+          if ('|&;({`'.includes(c)) cmd = true;
+          continue;
+        }
+        if (c === '\\') { push('', s.slice(i, i + 2)); i += 2; continue; }
+        if (c === '-' && (i === 0 || s[i - 1] === ' ' || s[i - 1] === '\t') && /[-A-Za-z0-9]/.test(s[i + 1] || '')) {
+          const m = mt(/--?[A-Za-z0-9][\w-]*/y, s, i);
+          if (m) { push('tk-attr', m[0]); i += m[0].length; lead = false; continue; }
+        }
+        const m = mt(/[^\s"'$`|&;()<>#=\\{}[\]]+/y, s, i);
+        if (m) {
+          const w = m[0]; const e = i + w.length;
+          i = e;
+          if (s[e] === '=' && cmd && /^[A-Za-z_]\w*$/.test(w)) { push('tk-type', w); push('tk-p', '='); i++; lead = false; continue; }
+          if (mode === 'docker' && lead && DOCKER_KW.has(w.toUpperCase()) && w === w.toUpperCase()) {
+            push('tk-kw', w); cmd = w === 'RUN' || w === 'CMD' || w === 'ENTRYPOINT'; lead = false; continue;
+          }
+          lead = false;
+          if (mode !== 'make' && SH_KW.has(w) && (mode !== 'docker' || cmd)) { push('tk-kw', w); cmd = SH_CMD_KW.has(w); continue; }
+          if (mode === 'docker' && w === 'AS') { push('tk-kw', w); cmd = false; continue; }
+          if (/^[0-9]+$/.test(w)) { push('tk-num', w); cmd = false; continue; }
+          if (cmd) { push('tk-fn', w); cmd = false; continue; }
+          push('', w); continue;
+        }
+        push('', c); i++; lead = false;
+      }
+    };
+  }
+  const shInit = () => ({ q: null, hd: null, hdTab: false });
+
+  /* --- YAML --- */
+  const R_YNUM = /^[-+]?(?:\d[\d_]*\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$|^0x[0-9a-fA-F]+$/;
+  const Y_KW = setOf('true false null yes no on off ~ True False Null TRUE FALSE NULL Yes No');
+  function scanYaml(s, st, push) {
+    const n = s.length;
+    const ind = wsEnd(s, 0);
+    if (st.bs >= 0) {
+      if (ind === n || ind > st.bs) { push('tk-str', s); return; }
+      st.bs = -1;
+    }
+    if (ind === n) { push('', s); return; }
+    let i = ind, base = ind;
+    push('', s.slice(0, ind));
+    if (s[i] === '#') { push('tk-com', s.slice(i)); return; }
+    if ((s.startsWith('---', i) || s.startsWith('...', i)) && (n - i === 3 || s[i + 3] === ' ')) { push('tk-p', s.slice(i, i + 3)); i += 3; }
+    while (s[i] === '-' && (i + 1 === n || s[i + 1] === ' ')) {
+      push('tk-p', '-'); i++;
+      const j = wsEnd(s, i); push('', s.slice(i, j)); i = j; base = i;
+    }
+    // key: quoted or plain up to ': ' (comment-aware)
+    if (i < n && !'[{&*!|>#%@`'.includes(s[i])) {
+      let colon = -1;
+      if (s[i] === '"' || s[i] === "'") {
+        const e = qEnd(s, i, s[i]);
+        if (e > 0) { const k = wsEnd(s, e + 1); if (s[k] === ':' && (k + 1 === n || s[k + 1] === ' ')) colon = k; }
+      } else {
+        for (let j = i; j < n; j++) {
+          const ch = s[j];
+          if (ch === ':' && (j + 1 === n || s[j + 1] === ' ' || s[j + 1] === '\t')) { colon = j; break; }
+          if (ch === '#' && (s[j - 1] === ' ' || s[j - 1] === '\t')) break;
+        }
+      }
+      if (colon > 0) {
+        const key = s.slice(i, colon), t = key.trimEnd();
+        push('tk-type', t); push('', key.slice(t.length)); push('tk-p', ':');
+        i = colon + 1;
+      }
+    }
+    let first = true;
+    while (i < n) {
+      const c = s[i];
+      if (c === ' ' || c === '\t') { const j = wsEnd(s, i); push('', s.slice(i, j)); i = j; continue; }
+      if (c === '#' && (i === 0 || s[i - 1] === ' ' || s[i - 1] === '\t')) { push('tk-com', s.slice(i)); return; }
+      if (c === '"') {
+        const e = qEnd(s, i, c);
+        if (e < 0) { push('tk-str', s.slice(i)); return; }
+        push('tk-str', s.slice(i, e + 1)); i = e + 1; first = false; continue;
+      }
+      if (c === "'") {
+        let j = i + 1;
+        for (; j < n; j++) { if (s[j] === "'") { if (s[j + 1] === "'") j++; else break; } }
+        push('tk-str', s.slice(i, Math.min(j + 1, n))); i = j + 1; first = false; continue;
+      }
+      if ('[]{},'.includes(c)) { push('tk-p', c); i++; first = false; continue; }
+      if (c === '&' || c === '*' || c === '!') {
+        const m = mt(/[&*!][^\s,\[\]{}]*/y, s, i);
+        push('tk-attr', m[0]); i += m[0].length; first = false; continue;
+      }
+      if (first && (c === '|' || c === '>')) {
+        const m = mt(/[|>][+-]?\d?(?=\s|$)/y, s, i);
+        if (m) { push('tk-p', m[0]); i += m[0].length; st.bs = base; first = false; continue; }
+      }
+      const m = mt(/[^\s,\[\]{}]+/y, s, i);
+      const w = m[0]; i += w.length; first = false;
+      if (w.length > 1 && w[w.length - 1] === ':') { push('tk-type', w.slice(0, -1)); push('tk-p', ':'); }
+      else if (R_YNUM.test(w)) push('tk-num', w);
+      else if (Y_KW.has(w)) push('tk-kw', w);
+      else push('', w);
+    }
+  }
+
+  /* --- SQL --- */
+  const SQL_KW = setOf('SELECT FROM WHERE AND OR NOT NULL IS IN LIKE BETWEEN EXISTS INSERT INTO VALUES UPDATE SET DELETE CREATE ALTER DROP TABLE VIEW INDEX DATABASE SCHEMA JOIN INNER LEFT RIGHT FULL OUTER CROSS ON USING AS GROUP BY ORDER HAVING LIMIT OFFSET UNION ALL DISTINCT CASE WHEN THEN ELSE END ASC DESC PRIMARY KEY FOREIGN REFERENCES UNIQUE DEFAULT CHECK CONSTRAINT ADD COLUMN TRUE FALSE BEGIN COMMIT ROLLBACK TRANSACTION WITH RECURSIVE RETURNING TRIGGER PROCEDURE FUNCTION IF REPLACE TRUNCATE GRANT REVOKE EXPLAIN OVER PARTITION CASCADE RESTRICT AUTOINCREMENT AUTO_INCREMENT ENGINE TEMPORARY TEMP PRAGMA');
+  const SQL_TY = setOf('INT INTEGER BIGINT SMALLINT TINYINT SERIAL BIGSERIAL DECIMAL NUMERIC FLOAT REAL DOUBLE BOOLEAN BOOL CHAR VARCHAR TEXT BLOB DATE TIME TIMESTAMP TIMESTAMPTZ DATETIME JSON JSONB UUID BYTEA');
+  function scanSql(s, st, push) {
+    const n = s.length;
+    let i = 0;
+    if (st.blk) {
+      const e = s.indexOf('*/');
+      if (e < 0) { push('tk-com', s); return; }
+      push('tk-com', s.slice(0, e + 2)); i = e + 2; st.blk = false;
+    } else if (st.q) {
+      let j = 0;
+      for (; j < n; j++) { if (s[j] === "'") { if (s[j + 1] === "'") j++; else break; } }
+      if (j >= n) { push('tk-str', s); return; }
+      push('tk-str', s.slice(0, j + 1)); i = j + 1; st.q = false;
+    }
+    while (i < n) {
+      const c = s[i];
+      if (c === ' ' || c === '\t') { const j = wsEnd(s, i); push('', s.slice(i, j)); i = j; continue; }
+      if (c === '-' && s[i + 1] === '-') { push('tk-com', s.slice(i)); return; }
+      if (c === '/' && s[i + 1] === '*') {
+        const e = s.indexOf('*/', i + 2);
+        if (e < 0) { push('tk-com', s.slice(i)); st.blk = true; return; }
+        push('tk-com', s.slice(i, e + 2)); i = e + 2; continue;
+      }
+      if (c === "'") {
+        let j = i + 1;
+        for (; j < n; j++) { if (s[j] === "'") { if (s[j + 1] === "'") j++; else break; } }
+        if (j >= n) { push('tk-str', s.slice(i)); st.q = true; return; }
+        push('tk-str', s.slice(i, j + 1)); i = j + 1; continue;
+      }
+      if (c === '"' || c === '`') {
+        const e = s.indexOf(c, i + 1);
+        const stop = e < 0 ? n : e + 1;
+        push('tk-type', s.slice(i, stop)); i = stop; continue;
+      }
+      if (isDigit(c)) { const m = mt(R_NUM, s, i); push('tk-num', m[0]); i += m[0].length; continue; }
+      const m = mt(R_ID, s, i);
+      if (m) {
+        const w = m[0]; i += w.length;
+        const u = w.toUpperCase();
+        if (SQL_KW.has(u)) push('tk-kw', w);
+        else if (SQL_TY.has(u)) push('tk-type', w);
+        else if (nextCh(s, i) === '(') push('tk-fn', w);
+        else push('', w);
+        continue;
+      }
+      push('tk-p', c); i++;
+    }
+  }
+
+  /* --- ignore files: '#' comments only --- */
+  function scanIgnore(s, st, push) {
+    const k = wsEnd(s, 0);
+    if (s[k] === '#') { push('', s.slice(0, k)); push('tk-com', s.slice(k)); }
+    else if (s[0] === '!') { push('tk-kw', '!'); push('', s.slice(1)); }
+    else push('', s);
+  }
+
+  const EXTRA_TOK = {
+    javascript: mkTok(scanJs, cInit),
+    typescript: mkTok(scanTs, cInit),
+    python: mkTok(scanPy, () => ({ tq: null, f: false })),
+    html: mkTok(scanHtml, htmlInit),
+    css: mkTok(scanCss, cssInit),
+    shell: mkTok(mkShell('sh'), shInit),
+    dockerfile: mkTok(mkShell('docker'), shInit),
+    makefile: mkTok(mkShell('make'), shInit),
+    yaml: mkTok(scanYaml, () => ({ bs: -1 })),
+    go: mkTok(scanGo, cInit),
+    c: mkTok(scanC, cInit),
+    cpp: mkTok(scanCpp, cInit),
+    java: mkTok(scanJava, cInit),
+    sql: mkTok(scanSql, () => ({ blk: false, q: false })),
+    gitignore: mkTok(scanIgnore, () => ({})),
+  };
+  // id → [status-bar label, indent unit, comment tokens]
+  const LANG_META = {
+    rust: ['Rust', 4], json: ['JSON', 2], toml: ['TOML', 4], markdown: ['Markdown', 4], plain: ['Plain Text', 4],
+    javascript: ['JavaScript', 2, ['//']], typescript: ['TypeScript', 2, ['//']],
+    python: ['Python', 4, ['#']], html: ['HTML', 2, ['<!--', '-->']], css: ['CSS', 2, ['/*', '*/']],
+    shell: ['Shell', 4, ['#']], yaml: ['YAML', 2, ['#']], go: ['Go', 4, ['//']],
+    c: ['C', 4, ['//']], cpp: ['C++', 4, ['//']], java: ['Java', 4, ['//']], sql: ['SQL', 4, ['--']],
+    dockerfile: ['Dockerfile', 4, ['#']], makefile: ['Makefile', 4, ['#']], gitignore: ['Ignore', 4, ['#']],
+  };
+  const EXTRA_COMMENTS = {};
+  for (const k in LANG_META) if (LANG_META[k][2]) EXTRA_COMMENTS[k] = LANG_META[k][2];
+  const EXTRA_EXT = {
+    js: 'javascript', mjs: 'javascript', cjs: 'javascript', jsx: 'javascript',
+    ts: 'typescript', mts: 'typescript', cts: 'typescript', tsx: 'typescript',
+    py: 'python', pyw: 'python', html: 'html', htm: 'html', css: 'css',
+    sh: 'shell', bash: 'shell', zsh: 'shell', yml: 'yaml', yaml: 'yaml', go: 'go',
+    c: 'c', h: 'c', cpp: 'cpp', hpp: 'cpp', cc: 'cpp', cxx: 'cpp', hh: 'cpp', hxx: 'cpp',
+    java: 'java', sql: 'sql', mk: 'makefile', dockerfile: 'dockerfile',
+  };
+  const NAME_LANG = {
+    dockerfile: 'dockerfile', makefile: 'makefile', gnumakefile: 'makefile',
+    '.gitignore': 'gitignore', '.dockerignore': 'gitignore', '.gitattributes': 'gitignore',
+    'cargo.lock': 'toml', '.env': 'shell', '.bashrc': 'shell', '.zshrc': 'shell',
+    '.profile': 'shell', '.bash_profile': 'shell', '.zprofile': 'shell',
+  };
+  /* ===== extra languages (END) ===== */
   // language registry — unknown langs fall back to plain
   const TOKENIZERS = {
     rust: tokenizeRust,
@@ -355,11 +1009,25 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     toml: tokenizeToml,
     markdown: tokenizeMarkdown,
     plain: tokenizePlain,
+    ...EXTRA_TOK,
   };
+  // line-comment syntax per language: [open] or [open, close]; absent = toggle is a no-op
+  const COMMENTS = { rust: ['//'], toml: ['#'], markdown: ['<!--', '-->'], ...EXTRA_COMMENTS };
   const tokenize = (lang, lines) => (TOKENIZERS[lang] || tokenizePlain)(lines);
 
   // file extension → language, so Save As can re-target highlighting
-  const EXT_LANG = { rs: 'rust', json: 'json', toml: 'toml', md: 'markdown', markdown: 'markdown' };
+  const EXT_LANG = { rs: 'rust', json: 'json', toml: 'toml', md: 'markdown', markdown: 'markdown', ...EXTRA_EXT };
+  // file name (or path) → language id: special names first, then extension
+  function detectLang(name) {
+    const base = String(name).slice(String(name).lastIndexOf('/') + 1).toLowerCase();
+    if (NAME_LANG[base]) return NAME_LANG[base];
+    if (base.startsWith('.env.')) return 'shell';
+    if (base.startsWith('dockerfile.')) return 'dockerfile';
+    const d = base.lastIndexOf('.');
+    return (d > 0 && EXT_LANG[base.slice(d + 1)]) || 'plain';
+  }
+  const unitFor = (lang) => (LANG_META[lang] ? LANG_META[lang][1] : 4);
+  const langLabel = (name) => (LANG_META[detectLang(name)] || LANG_META.plain)[0];
 
   /* --------------------------------------------------------------- state */
 
@@ -440,6 +1108,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     buf.lineEls = [];
 
     const frag = document.createDocumentFragment();
+    frag.appendChild(findLayer);
     frag.appendChild(selLayer);
 
     let prevLevel = 0;
@@ -477,6 +1146,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     frag.appendChild(caretEl);
     codeEl.replaceChildren(frag);
     measure();
+    findOnRender();
   }
 
   /* --------------------------------------------------------------- paint */
@@ -575,10 +1245,12 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
   }
 
   function paintAll(scroll = true) {
+    if (!active) return;   // all tabs closed (delete in the tree): nothing to paint
     paintCur();
     paintCaret();
     paintSel();
     paintBrk();
+    findOnPaint();
     if (Engine.onSel) Engine.onSel({ line: active.sel.hy + 1, col: active.sel.hx + 1 });
     if (scroll) ensureVisible();
   }
@@ -666,11 +1338,17 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     const buf = active;
     const { x, y } = head();
     const line = buf.lines[y];
-    const isOpener = !!PAIRS[ch] || ch === '"';
-    const closer = ch === '"' ? '"' : PAIRS[ch];
+    const isQuote = QUOTES.has(ch);
+    const prev = line[x - 1], next = line[x];
+    // ' and ` only auto-pair away from words (don't, it's) and Rust lifetimes (&'a, <'a)
+    const quoteOk = ch === '"' || (
+      !(prev && IS_WORD(prev)) && !(next && IS_WORD(next)) &&
+      !(ch === "'" && buf.lang === 'rust' && (prev === '&' || prev === '<')));
+    const isOpener = !!PAIRS[ch] || isQuote;
+    const closer = isQuote ? ch : PAIRS[ch];
 
     // skip over an existing closer / closing quote
-    if ((CLOSER[ch] || ch === '"') && line[x] === ch) { moveH(1); return; }
+    if ((CLOSER[ch] || isQuote) && line[x] === ch) { moveH(1); return; }
 
     // dedent a closer typed on an indentation-only line
     if (CLOSER[ch] && !selText() && line.slice(0, x).trim() === '' && x >= buf.unit) {
@@ -694,7 +1372,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     }
 
     // auto-pair
-    if (isOpener) { pushUndo(); insertText(ch + closer, 1); return; }
+    if (isOpener && (!isQuote || quoteOk)) { pushUndo(); insertText(ch + closer, 1); return; }
 
     pushUndo('type');
     insertText(ch);
@@ -749,9 +1427,9 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     if (x > 0) {
       const line = buf.lines[y];
       const a = line[x - 1], b = line[x];
-      const cut = PAIRS[a] === b ? 2 : 1;   // delete empty pairs together
-      buf.lines[y] = line.slice(0, x - cut) + line.slice(x);
-      collapse(x - cut, y);
+      const isPair = b !== undefined && (PAIRS[a] === b || (QUOTES.has(a) && a === b));   // empty pair: delete both sides
+      buf.lines[y] = line.slice(0, x - 1) + line.slice(isPair ? x + 1 : x);
+      collapse(x - 1, y);
     } else { // join with previous line
       const prev = buf.lines[y - 1];
       buf.lines.splice(y - 1, 2, prev + buf.lines[y]);
@@ -816,6 +1494,153 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     }
     clampSel();
     afterEdit();
+  }
+
+  /* ------------------------------------------------------- line commands */
+
+  // lines touched by the selection; a multi-line selection ending at column 0 leaves that last line out
+  function lineRange() {
+    let [, y0, x1, y1] = ord();
+    if (y1 > y0 && x1 === 0) y1--;
+    return [y0, y1];
+  }
+
+  const indentOf = (line) => (line.match(/^[ \t]*/) || [''])[0];
+
+  function toggleComment() {
+    const buf = active;
+    const tok = COMMENTS[buf.lang];
+    if (!tok) return;
+    const [open, close] = tok;
+    const [y0, y1] = lineRange();
+    let ys = [];
+    for (let y = y0; y <= y1; y++) if (buf.lines[y].trim()) ys.push(y);
+    if (!ys.length) {
+      if (y0 !== y1) return;
+      ys = [y0];   // a single blank line still takes a comment marker
+    }
+    const un = ys.every((y) => {
+      const t = buf.lines[y].trim();
+      return t.startsWith(open) && (!close || (t.endsWith(close) && t.length >= open.length + close.length));
+    });
+    const pos = {}, delta = {};
+    pushUndo();
+    if (un) {
+      for (const y of ys) {
+        const line = buf.lines[y];
+        const at = indentOf(line).length;
+        let rest = line.slice(at + open.length);
+        const removed = rest.startsWith(' ') ? open.length + 1 : open.length;
+        if (rest.startsWith(' ')) rest = rest.slice(1);
+        if (close) rest = rest.replace(new RegExp(`\\s?${close.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`), '');
+        buf.lines[y] = line.slice(0, at) + rest;
+        pos[y] = at; delta[y] = -removed;
+      }
+    } else {
+      const m = Math.min(...ys.map((y) => indentOf(buf.lines[y]).length));
+      const pre = open + ' ';
+      for (const y of ys) {
+        const line = buf.lines[y];
+        buf.lines[y] = line.slice(0, m) + pre + line.slice(m) + (close ? ' ' + close : '');
+        pos[y] = m; delta[y] = pre.length;
+      }
+    }
+    const s = buf.sel;
+    const adj = (x, y) => (y in pos && x >= pos[y] ? Math.max(pos[y], x + delta[y]) : x);
+    s.ax = adj(s.ax, s.ay);
+    s.hx = adj(s.hx, s.hy);
+    buf.goalCol = null;
+    clampSel();
+    afterEdit();
+  }
+
+  function duplicateLines(dir) {
+    const buf = active;
+    const [y0, y1] = lineRange();
+    const block = buf.lines.slice(y0, y1 + 1);
+    pushUndo();
+    if (dir > 0) {
+      buf.lines.splice(y1 + 1, 0, ...block);
+      buf.sel.ay += block.length; buf.sel.hy += block.length;   // selection follows the lower copy
+    } else {
+      buf.lines.splice(y0, 0, ...block);                        // selection stays on the upper copy
+    }
+    buf.goalCol = null;
+    afterEdit();
+  }
+
+  function moveLines(dir) {
+    const buf = active;
+    const [y0, y1] = lineRange();
+    if (dir < 0 ? y0 === 0 : y1 === buf.lines.length - 1) return;
+    pushUndo();
+    if (dir < 0) {
+      const [moved] = buf.lines.splice(y0 - 1, 1);
+      buf.lines.splice(y1, 0, moved);
+    } else {
+      const [moved] = buf.lines.splice(y1 + 1, 1);
+      buf.lines.splice(y0, 0, moved);
+    }
+    buf.sel.ay += dir; buf.sel.hy += dir;
+    afterEdit();
+  }
+
+  function deleteLines() {
+    const buf = active;
+    const [y0, y1] = lineRange();
+    const x = buf.sel.hx;
+    pushUndo();
+    buf.lines.splice(y0, y1 - y0 + 1);
+    if (!buf.lines.length) buf.lines.push('');
+    const ny = Math.min(y0, buf.lines.length - 1);
+    collapse(Math.min(x, buf.lines[ny].length), ny);
+    afterEdit();
+  }
+
+  function insertLine(below) {
+    const buf = active;
+    const y = buf.sel.hy;
+    const ind = indentOf(buf.lines[y]);
+    pushUndo();
+    const at = below ? y + 1 : y;
+    buf.lines.splice(at, 0, ind);
+    collapse(ind.length, at);
+    afterEdit();
+  }
+
+  function selectLine() {
+    const buf = active;
+    const last = buf.lines.length - 1;
+    const [x0, y0, x1, y1] = ord();
+    let ay = y0, hy, hx = 0;
+    if (x0 === 0 && x1 === 0 && y1 > y0) {              // already whole lines: grow by one
+      hy = Math.min(y1 + 1, last);
+      if (y1 === last) hx = buf.lines[last].length;
+    } else if (y1 < last) {
+      hy = y1 + 1;
+    } else {
+      hy = last; hx = buf.lines[last].length;
+    }
+    buf.sel = { ax: 0, ay, hx, hy };
+    buf.goalCol = null;
+    paintAll();
+  }
+
+  const LINE_CMDS = {
+    toggleComment, selectLine,
+    duplicateDown: () => duplicateLines(1), duplicateUp: () => duplicateLines(-1),
+    moveUp: () => moveLines(-1), moveDown: () => moveLines(1),
+    deleteLine: deleteLines,
+    insertBelow: () => insertLine(true), insertAbove: () => insertLine(false),
+  };
+  const LINE_EDITS = new Set(Object.keys(LINE_CMDS).filter((n) => n !== 'selectLine'));
+
+  // palette entry point: same guards as the keydown path
+  function runLineCmd(name) {
+    if (!active || !LINE_CMDS[name]) return;
+    if (active.readOnly && LINE_EDITS.has(name)) return;
+    LINE_CMDS[name]();
+    focus();
   }
 
   /* ------------------------------------------------------------- motion */
@@ -1017,16 +1842,25 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     // read-only buffer: motion / selection / copy still pass, everything that edits is dropped
     if (active?.readOnly &&
         ((mod && (k === 'z' || k === 'Z' || k === 'y' || k === 'Y' || k === 'x' || k === 'v')) ||
+         (mod && (k === '/' || (e.shiftKey && (k === 'k' || k === 'K')))) ||
+         (e.altKey && !mod && (k === 'ArrowUp' || k === 'ArrowDown')) ||
          k === 'Backspace' || k === 'Delete' || k === 'Enter' || k === 'Tab' ||
          (!mod && !e.altKey && k.length === 1))) {
       e.preventDefault();
       return;
     }
 
-    if (mod && e.shiftKey && (k === 'z' || k === 'Z')) { redo(); e.stopPropagation(); }   // redo wins over zen while editing
+    if (findKey(e)) { /* find widget shortcut */ }
+    else if (mod && e.shiftKey && (k === 'z' || k === 'Z')) { redo(); e.stopPropagation(); }   // redo wins over zen while editing
     else if (mod && !e.shiftKey && (k === 'z' || k === 'Z')) undo();
     else if (mod && (k === 'y' || k === 'Y')) redo();
     else if (mod && (k === 'a' || k === 'A')) selectAll();
+    else if (mod && !e.altKey && k === '/') toggleComment();
+    else if (mod && !e.altKey && e.shiftKey && (k === 'k' || k === 'K')) deleteLines();
+    else if (mod && !e.altKey && (k === 'l' || k === 'L') && !e.shiftKey) selectLine();
+    else if (mod && !e.altKey && k === 'Enter') insertLine(!e.shiftKey);
+    else if (e.altKey && !mod && e.shiftKey && (k === 'ArrowUp' || k === 'ArrowDown')) duplicateLines(k === 'ArrowDown' ? 1 : -1);
+    else if (e.altKey && !mod && !e.shiftKey && (k === 'ArrowUp' || k === 'ArrowDown')) moveLines(k === 'ArrowDown' ? 1 : -1);
     else if (k === 'Backspace') backspace(mod);
     else if (k === 'Delete') mod ? deleteWordRight() : del();
     else if (k === 'Enter') newline();
@@ -1075,6 +1909,374 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     insertText(t.replace(/\r\n?/g, '\n'));
   });
 
+  /* ================================================================ find ==
+     In-file Find / Replace. Search runs per line (no multi-line matches).
+     The pure helpers between the find:pure markers have no DOM access and are
+     unit-tested from /tmp; the rest wires the floating #find-widget, the
+     highlight layer (.find-layer inside .code) and the shortcuts. */
+  /* find:pure:start */
+  function fEscape(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+  function fBuild(q, o) {
+    try { return { re: new RegExp(o.regex ? q : fEscape(q), o.cs ? 'g' : 'gi') }; }
+    catch (err) { return { error: String(err && err.message || err) }; }
+  }
+  const F_WORD = /[A-Za-z0-9_]/;
+  // every match in one line as exec results; an empty match always advances
+  // lastIndex so ^, x*, \b can never loop forever
+  function* fIter(re, line, whole) {
+    re.lastIndex = 0;
+    let m;
+    while ((m = re.exec(line))) {
+      const len = m[0].length;
+      if (len === 0) { re.lastIndex = m.index + 1; if (whole) continue; }
+      else if (whole) {
+        const a = line[m.index - 1], b = line[m.index + len];
+        if ((a && F_WORD.test(a)) || (b && F_WORD.test(b))) { re.lastIndex = m.index + 1; continue; }
+      }
+      yield m;
+    }
+  }
+  function fFind(lines, q, o, cap) {
+    if (!q) return { matches: [], capped: false, error: null };
+    const b = fBuild(q, o);
+    if (b.error) return { matches: [], capped: false, error: b.error };
+    const out = [];
+    let capped = false;
+    outer: for (let y = 0; y < lines.length; y++) {
+      for (const m of fIter(b.re, lines[y], o.word)) {
+        if (out.length >= cap) { capped = true; break outer; }
+        out.push({ y, x: m.index, len: m[0].length });
+      }
+    }
+    return { matches: out, capped, error: null };
+  }
+  // JS-style replacement patterns: $$ $& $` $' $1..$99 $<name>
+  function fExpand(repl, m, line) {
+    let out = '';
+    for (let i = 0; i < repl.length; i++) {
+      const c = repl[i];
+      if (c !== '$' || i === repl.length - 1) { out += c; continue; }
+      const n = repl[i + 1];
+      if (n === '$') { out += '$'; i++; }
+      else if (n === '&') { out += m[0]; i++; }
+      else if (n === '`') { out += line.slice(0, m.index); i++; }
+      else if (n === "'") { out += line.slice(m.index + m[0].length); i++; }
+      else if (n >= '0' && n <= '9') {
+        const two = Number(repl.slice(i + 1, i + 3));
+        const one = Number(n);
+        if (/^\d\d$/.test(repl.slice(i + 1, i + 3)) && two >= 1 && two < m.length) { out += m[two] ?? ''; i += 2; }
+        else if (one >= 1 && one < m.length) { out += m[one] ?? ''; i++; }
+        else out += '$';
+      } else if (n === '<' && m.groups) {
+        const end = repl.indexOf('>', i + 2);
+        const name = end > 0 ? repl.slice(i + 2, end) : null;
+        if (name !== null && name in m.groups) { out += m.groups[name] ?? ''; i = end; } else out += '$';
+      } else out += '$';
+    }
+    return out;
+  }
+  function fReplaceLine(re, line, o, repl) {
+    let out = '', last = 0, n = 0;
+    for (const m of fIter(re, line, o.word)) {
+      out += line.slice(last, m.index) + (o.regex ? fExpand(repl, m, line) : repl);
+      last = m.index + m[0].length;
+      n++;
+    }
+    return n ? { text: out + line.slice(last), count: n } : { text: line, count: 0 };
+  }
+  function fReplaceLines(lines, q, o, repl) {
+    const b = q ? fBuild(q, o) : { error: 'empty' };
+    if (b.error) return { lines, count: 0, error: b.error };
+    const next = lines.slice();
+    let count = 0;
+    for (let y = 0; y < next.length; y++) {
+      const r = fReplaceLine(b.re, next[y], o, repl);
+      if (r.count) { next[y] = r.text; count += r.count; }
+    }
+    return { lines: next, count, error: null };
+  }
+  /* find:pure:end */
+  const FIND_CAP = 10000;
+  const F = {
+    open: false, rep: false, q: '', cs: false, word: false, regex: false,
+    matches: [], capped: false, error: null, buf: null,
+    timer: 0, raf: 0, anchor: { x: 0, y: 0 },
+  };
+  const findLayer = document.createElement('div');
+  findLayer.className = 'find-layer';
+  const fwEl = document.getElementById('find-widget');
+  const fIn = document.getElementById('fw-find');
+  const fRepl = document.getElementById('fw-repl');
+  const fCount = document.getElementById('fw-count');
+  const fExpandBtn = document.getElementById('fw-expand');
+  const fRepBtns = [document.getElementById('fw-rep-one'), document.getElementById('fw-rep-all')];
+  const fOpts = () => ({ cs: F.cs, word: F.word, regex: F.regex });
+  // first match at or after (y, x) in document order (matches are sorted)
+  function fLower(y, x) {
+    let lo = 0, hi = F.matches.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1, m = F.matches[mid];
+      if (m.y < y || (m.y === y && m.x < x)) lo = mid + 1; else hi = mid;
+    }
+    return lo;
+  }
+  // index of the match that is exactly the current selection, else -1
+  function fSelIdx() {
+    if (!active) return -1;
+    const [x0, y0, x1, y1] = ord();
+    if (y0 !== y1) return -1;
+    const i = fLower(y0, x0), m = F.matches[i];
+    return m && m.y === y0 && m.x === x0 && m.x + m.len === x1 ? i : -1;
+  }
+  function fDisplayIdx() {
+    const s = fSelIdx();
+    if (s >= 0) return s;
+    const [x0, y0] = ord();
+    const i = fLower(y0, x0);
+    return i < F.matches.length ? i : 0;
+  }
+  function fSetCount() {
+    const n = F.matches.length;
+    let t = '', none = false;
+    if (F.error) { t = 'Invalid regex'; none = true; }
+    else if (F.q) {
+      if (!n) { t = 'No results'; none = true; }
+      else t = `${fDisplayIdx() + 1} of ${F.capped ? `${FIND_CAP}+` : n}`;
+    }
+    fIn.classList.toggle('invalid', !!F.error);
+    fIn.title = F.error || '';
+    fCount.textContent = t;
+    fCount.classList.toggle('none', none);
+  }
+  function fPaint() {
+    findLayer.replaceChildren();
+    if (!F.open || !active || F.buf !== active || !F.matches.length) return;
+    const st = surface.scrollTop, vh = surface.clientHeight;
+    const y0 = Math.max(0, Math.floor((st - padTop) / lh) - 1);
+    const y1 = Math.ceil((st + vh - padTop) / lh) + 1;
+    const cur = fSelIdx();
+    const frag = document.createDocumentFragment();
+    for (let i = fLower(y0, 0); i < F.matches.length; i++) {
+      const m = F.matches[i];
+      if (m.y > y1) break;
+      const r = document.createElement('div');
+      r.className = i === cur ? 'find-rect cur' : 'find-rect';
+      r.style.left = `${contentX + m.x * cw}px`;
+      r.style.top = `${padTop + m.y * lh}px`;
+      r.style.width = `${Math.max(m.len * cw, 2)}px`;
+      r.style.height = `${lh}px`;
+      frag.appendChild(r);
+    }
+    findLayer.appendChild(frag);
+  }
+  function fButtons() {
+    const ro = !!active?.readOnly;
+    for (const b of fRepBtns) b.disabled = ro;
+    fRepl.disabled = ro;
+    fRepl.title = ro ? 'Read-only file' : '';
+  }
+  function fRecompute() {
+    clearTimeout(F.timer); F.timer = 0;
+    if (!F.open || !active) return;
+    const r = fFind(active.lines, F.q, fOpts(), FIND_CAP);
+    F.matches = r.matches; F.capped = r.capped; F.error = r.error; F.buf = active;
+    fSetCount(); fPaint(); fButtons();
+  }
+  // edits only re-count after a short pause so typing is never blocked
+  function fSchedule() {
+    if (!F.open) return;
+    clearTimeout(F.timer);
+    F.timer = setTimeout(fRecompute, 100);
+  }
+  function findOnRender() {   // end of renderAll
+    if (!F.open) return;
+    if (F.buf !== active) { F.matches = []; F.buf = active; fRecompute(); } else fSchedule();
+  }
+  function findOnPaint() {    // end of paintAll: caret moved → current match / counter
+    if (!F.open) return;
+    fSetCount(); fPaint();
+  }
+  surface.addEventListener('scroll', () => {
+    if (!F.open || F.raf) return;
+    F.raf = requestAnimationFrame(() => { F.raf = 0; fPaint(); });
+  }, { passive: true });
+  function fReveal(m) {
+    const top = padTop + m.y * lh, st = surface.scrollTop, vh = surface.clientHeight;
+    if (top < st + 40 || top + lh > st + vh) surface.scrollTop = Math.max(0, top - vh / 2 + lh);
+    const xl = contentX + m.x * cw, xr = xl + m.len * cw;
+    const sl = surface.scrollLeft, vw = surface.clientWidth;
+    if (xl < sl + contentX) surface.scrollLeft = Math.max(0, xl - contentX - 8);
+    else if (xr > sl + vw) surface.scrollLeft = xr - vw + 40;
+    fPaint();
+  }
+  function fSelect(m) {
+    active.sel = { ax: m.x, ay: m.y, hx: m.x + m.len, hy: m.y };
+    active.goalCol = null;
+    F.anchor = { x: m.x, y: m.y };
+    paintAll(false);
+    fReveal(m);
+  }
+  function fStep(dir) {
+    if (!active) return;
+    if (F.buf !== active || F.timer) fRecompute();
+    const n = F.matches.length;
+    if (!n) return;
+    const s = fSelIdx();
+    const [x0, y0] = ord();
+    let i;
+    if (dir > 0) { i = s >= 0 ? (s + 1) % n : fLower(y0, x0); if (i >= n) i = 0; }
+    else { i = s >= 0 ? (s - 1 + n) % n : fLower(y0, x0) - 1; if (i < 0) i = n - 1; }
+    fSelect(F.matches[i]);
+  }
+  // query / option change: recount, then jump to the first match from the anchor
+  function fIncremental() {
+    fRecompute();
+    if (!F.matches.length) return;
+    let i = fLower(F.anchor.y, F.anchor.x);
+    if (i >= F.matches.length) i = 0;
+    fSelect(F.matches[i]);
+  }
+  function fReplaceOne() {
+    if (!active || active.readOnly) return;
+    fRecompute();
+    if (!F.matches.length) return;
+    const s = fSelIdx();
+    if (s < 0) { fStep(1); return; }
+    const m = F.matches[s];
+    const b = fBuild(F.q, fOpts());
+    if (b.error) return;
+    const line = active.lines[m.y];
+    let rep = fRepl.value;
+    if (F.regex) {
+      for (const mm of fIter(b.re, line, F.word)) {
+        if (mm.index === m.x) { rep = fExpand(rep, mm, line); break; }
+      }
+    }
+    pushUndo();
+    insertText(rep);
+    if (m.len === 0) {   // step past an empty match so the next one is a different position
+      const sl = active.sel, ll = active.lines[sl.hy].length;
+      if (sl.hx < ll) collapse(sl.hx + 1, sl.hy);
+      else if (sl.hy + 1 < active.lines.length) collapse(0, sl.hy + 1);
+    }
+    paintAll(false);
+    fRecompute();
+    fStep(1);
+  }
+  function fReplaceAll() {
+    if (!active || active.readOnly || !F.q) return;
+    const r = fReplaceLines(active.lines, F.q, fOpts(), fRepl.value);
+    if (r.error || !r.count) return;
+    pushUndo();                 // one snapshot → the whole replace is one undo step
+    active.lines = r.lines;
+    collapse(active.sel.hx, active.sel.hy);
+    clampSel();
+    afterEdit();
+    fRecompute();
+  }
+  function fSetReplace(v) {
+    F.rep = v;
+    fwEl.classList.toggle('replace', v);
+    fExpandBtn.setAttribute('aria-expanded', String(v));
+  }
+  function fSetOpt(name, v) {
+    F[name] = v;
+    const b = fwEl.querySelector(`[data-fw="${name}"]`);
+    b.classList.toggle('on', v);
+    b.setAttribute('aria-pressed', String(v));
+  }
+  function fToggle(name) { fSetOpt(name, !F[name]); if (F.open) fIncremental(); }
+  function fSeed(wasOpen) {
+    const [x0, y0, x1, y1] = ord();
+    let seed = '';
+    if (y0 === y1 && x1 > x0) seed = active.lines[y0].slice(x0, x1);
+    else if (!wasOpen) {
+      const { x, y } = head(), line = active.lines[y];
+      let a = x, b = x;
+      while (a > 0 && IS_WORD(line[a - 1])) a--;
+      while (b < line.length && IS_WORD(line[b])) b++;
+      seed = line.slice(a, b);
+    }
+    if (seed) { F.q = F.regex ? fEscape(seed) : seed; fIn.value = F.q; }
+    F.anchor = { x: x0, y: y0 };
+  }
+  function fOpen(rep) {
+    if (!active || !fwEl || surface.offsetParent === null) return;
+    const wasOpen = F.open;
+    F.open = true;
+    fwEl.classList.add('open');
+    if (rep) fSetReplace(true);
+    fSeed(wasOpen);
+    fRecompute();
+    const target = rep && F.q ? fRepl : fIn;
+    target.focus();
+    target.select();
+  }
+  function fClose() {
+    if (!F.open) return;
+    F.open = false;
+    clearTimeout(F.timer); F.timer = 0;
+    fwEl.classList.remove('open');
+    findLayer.replaceChildren();
+    F.matches = [];
+    focus();
+  }
+  // shortcuts while the editor textarea has focus; true = consumed
+  function findKey(e) {
+    if (!fwEl) return false;
+    const mod = e.ctrlKey || e.metaKey, k = e.key;
+    if (mod && !e.altKey && !e.shiftKey && (k === 'f' || k === 'F')) { fOpen(false); return true; }
+    if (mod && !e.altKey && !e.shiftKey && (k === 'h' || k === 'H')) { fOpen(true); return true; }
+    if (!mod && !e.altKey && k === 'F3') { if (F.open) fStep(e.shiftKey ? -1 : 1); else fOpen(false); return true; }
+    if (!F.open) return false;
+    if (k === 'Escape') { fClose(); return true; }
+    return fAltToggle(e);
+  }
+  function fAltToggle(e) {
+    if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return false;
+    const name = { KeyC: 'cs', KeyW: 'word', KeyR: 'regex' }[e.code];
+    if (!name) return false;
+    fToggle(name);
+    return true;
+  }
+  // keys typed inside the widget inputs: handled here, never forwarded
+  function fwKey(e, isRepl) {
+    const mod = e.ctrlKey || e.metaKey, k = e.key;
+    const eat = () => { e.preventDefault(); e.stopPropagation(); };
+    if (k === 'Escape') { eat(); fClose(); return; }
+    if (k === 'Enter') {
+      eat();
+      if (mod && e.altKey) fReplaceAll();
+      else if (isRepl) fReplaceOne();
+      else fStep(e.shiftKey ? -1 : 1);
+      return;
+    }
+    if (k === 'F3') { eat(); fStep(e.shiftKey ? -1 : 1); return; }
+    if (fAltToggle(e)) { eat(); return; }
+    if (mod && !e.altKey && !e.shiftKey && (k === 'f' || k === 'F')) { eat(); fIn.focus(); fIn.select(); return; }
+    if (mod && !e.altKey && !e.shiftKey && (k === 'h' || k === 'H')) { eat(); fSetReplace(true); fRepl.focus(); fRepl.select(); return; }
+    // native input undo/redo must not reach the app (Ctrl+Shift+Z = zen)
+    if (mod && (k === 'z' || k === 'Z' || k === 'y' || k === 'Y')) e.stopPropagation();
+  }
+  if (fwEl) {
+    fIn.addEventListener('input', () => { F.q = fIn.value; fIncremental(); });
+    fIn.addEventListener('keydown', (e) => fwKey(e, false));
+    fRepl.addEventListener('keydown', (e) => fwKey(e, true));
+    // buttons never steal focus from the input
+    fwEl.addEventListener('mousedown', (e) => { if (e.target.closest('button')) e.preventDefault(); });
+    fwEl.querySelectorAll('[data-fw]').forEach((b) => b.addEventListener('click', () => fToggle(b.dataset.fw)));
+    document.getElementById('fw-next').addEventListener('click', () => fStep(1));
+    document.getElementById('fw-prev').addEventListener('click', () => fStep(-1));
+    document.getElementById('fw-close').addEventListener('click', fClose);
+    fRepBtns[0].addEventListener('click', fReplaceOne);
+    fRepBtns[1].addEventListener('click', fReplaceAll);
+    fExpandBtn.addEventListener('click', () => { fSetReplace(!F.rep); (F.rep ? fRepl : fIn).focus(); });
+  }
+  const FindAPI = {
+    open: fOpen, close: fClose,
+    next: () => fStep(1), prev: () => fStep(-1),
+    get isOpen() { return F.open; },
+  };
   /* ------------------------------------------------------------- engine */
 
   function show(id) {
@@ -1096,22 +2298,62 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
 
   // one save routine shared by save() and saveAll(); untitled buffers under
   // Tauri have no real path yet — app.js routes the active one through Save As
+  // returns a promise (resolves once the write finished) so rename can await it
   function saveBuf(buf) {
-    if (!buf || (TAURI && !buf.path)) return;
+    if (!buf || (TAURI && !buf.path)) return Promise.resolve();
     buf.dirty = false;
     tabEl(buf.id)?.classList.remove('modified');
-    if (TAURI) {
-      invoke('write_file', { path: buf.path, contents: buf.lines.join('\n') })
-        .catch(() => { buf.dirty = true; tabEl(buf.id)?.classList.add('modified'); });
-    }
+    if (!TAURI) return Promise.resolve();
+    return invoke('write_file', { path: buf.path, contents: buf.lines.join('\n') })
+      .catch((e) => { buf.dirty = true; tabEl(buf.id)?.classList.add('modified'); throw e; });
   }
 
-  function save() { saveBuf(active); }
+  // fire-and-forget callers: failure is already reflected by the restored dirty dot
+  function save() { return saveBuf(active).catch(() => {}); }
 
   function saveAll() {
+    const jobs = [];
     for (const buf of buffers.values()) {
-      if (buf.dirty) saveBuf(buf);
+      if (buf.dirty) jobs.push(saveBuf(buf));
     }
+    return Promise.all(jobs).then(() => {});
+  }
+
+  // save dirty buffers at `path` or under it; rejects if any write fails
+  function saveMany(path) {
+    const jobs = [];
+    for (const buf of buffers.values()) {
+      if (buf.dirty && (buf.id === path || buf.id.startsWith(`${path}/`))) jobs.push(saveBuf(buf));
+    }
+    return Promise.all(jobs).then(() => {});
+  }
+
+  // move a buffer to a new id/path (rename, Save As); keeps lines/sel/undo/dirty
+  function rekey(oldId, newId) {
+    const buf = buffers.get(oldId);
+    if (!buf || !newId || oldId === newId) return false;
+    buffers.delete(oldId);
+    buf.id = buf.path = newId;
+    buf.name = newId.slice(newId.lastIndexOf('/') + 1);
+    buf.lang = detectLang(newId);
+    buf.unit = unitFor(buf.lang);
+    buffers.set(newId, buf);          // overwrites a stale buffer left by a closed tab
+    if (activeId === oldId) {
+      activeId = newId;
+      renderAll();
+      paintAll(false);
+    }
+    return true;
+  }
+
+  // drop buffers at/under `path` without a dirty prompt; returns the removed ids
+  function closeUnder(path) {
+    const removed = [];
+    for (const id of [...buffers.keys()]) {
+      if (id === path || id.startsWith(`${path}/`)) { buffers.delete(id); removed.push(id); }
+    }
+    if (activeId !== null && removed.includes(activeId)) { active = null; activeId = null; }
+    return removed;
   }
 
   function reveal(line, col = 0) {
@@ -1135,27 +2377,13 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
 
   const Engine = {
     show, focus, save, saveAll, reveal, reset, relayout,
-    setPath(id, path) {                       // untitled → real path; keeps lines/sel/undo/dirty
-      const buf = buffers.get(id);
-      if (!buf || !path || id === path) return false;
-      buffers.delete(id);
-      buf.id = buf.path = path;
-      // re-derive language from the saved extension so highlighting follows
-      buf.name = path.slice(path.lastIndexOf('/') + 1);
-      const lang = EXT_LANG[path.slice(path.lastIndexOf('.') + 1).toLowerCase()] || 'plain';
-      if (lang !== buf.lang) {
-        buf.lang = lang;
-        buf.unit = lang === 'json' ? 2 : 4;
-        renderAll();
-        paintAll(false);
-      }
-      buffers.set(path, buf);
-      if (activeId === id) activeId = path;
-      return true;
-    },
+    find: FindAPI,
+    rekey, closeUnder, saveMany, detectLang, langLabel,
+    run: runLineCmd,
+    setPath(id, path) { return !!path && rekey(id, path); },   // untitled → real path
     dismissNotice() { if (active) active.notice = null; },   // banner stays hidden for this buffer session
     open(id, name, lang, text, caret) {      // Tauri entry point — registers a real buffer
-      const buf = makeBuffer(id, { name, lang, unit: lang === 'json' ? 2 : 4, text, caret });
+      const buf = makeBuffer(id, { name, lang, unit: unitFor(lang), text, caret });
       // the tab id doubles as the file path — except untitled buffers, which
       // only get a real path through Save As
       buf.path = id.startsWith('untitled:') ? null : id;
