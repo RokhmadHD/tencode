@@ -71,6 +71,8 @@ ok('passThrough: shell keys stay with the shell', () => {
   assert(!pt({ key: '1', code: 'Digit1', ctrlKey: true, shiftKey: true }));
   assert(!pt({ key: 'F5', code: 'F5' }));
   assert(!pt({ key: 'F6', code: 'F6', ctrlKey: true }));
+  assert(!pt({ key: 'ArrowLeft', code: 'ArrowLeft', ctrlKey: true, altKey: true }));    // directional group focus is not passed through
+  assert(!pt({ key: 'ArrowDown', code: 'ArrowDown', metaKey: true, altKey: true }));
   assert(!pt({ key: 'a', code: 'KeyA' }));
   assert(!pt({ key: '`', code: 'Backquote' }));                    // plain backtick types a backtick
 });

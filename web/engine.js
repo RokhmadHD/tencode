@@ -1032,6 +1032,8 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
 
   const buffers = new Map();   // tabId → buffer (shared by every view that shows it)
   const views = new Map();     // viewId → view
+  let reparenting = false;     // a group element is being moved in the DOM: scroll events are noise (offset reset to 0)
+  let reparentGen = 0;
   let activeView = null;
 
   function makeBuffer(id, spec) {
@@ -1949,6 +1951,9 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     if (surface.offsetParent === null) return;   // editor hidden (settings/welcome)
     const mod = e.ctrlKey || e.metaKey;
     const k = e.key;
+    // Ctrl/Cmd+Alt+Arrow = focus the neighbouring group (app.js): never a caret move. AltGr layouts report
+    // ctrl+alt, so they keep moving the caret. No preventDefault: the event bubbles to the window handler.
+    if (mod && e.altKey && !e.shiftKey && !e.getModifierState?.('AltGraph') && k.startsWith('Arrow')) return;
     let handled = true;
 
     // read-only buffer: motion / selection / copy still pass, everything that edits is dropped
@@ -2296,11 +2301,23 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
 
   function relayout() { measure(); paintAll(false); }
 
-  on(surface, 'scroll', () => { if (st) { st.scrollTop = surface.scrollTop; st.scrollLeft = surface.scrollLeft; } }, { passive: true });
+  on(surface, 'scroll', () => { if (reparenting) return; if (st) { st.scrollTop = surface.scrollTop; st.scrollLeft = surface.scrollLeft; } }, { passive: true });
   function restoreScroll() {
     if (!st) return;
     if (st.scrollTop != null && surface.scrollTop !== st.scrollTop) surface.scrollTop = st.scrollTop;
     if (st.scrollLeft != null && surface.scrollLeft !== st.scrollLeft) surface.scrollLeft = st.scrollLeft;
+  }
+
+  // visible surfaces only: hidden / collapsed views keep their saved offsets untouched
+  function snapScroll() {
+    if (!st || surface.offsetParent === null || surface.clientHeight === 0) return null;
+    return { top: surface.scrollTop, left: surface.scrollLeft };
+  }
+  function applyScroll(sn) {
+    if (!st || !sn) return;
+    st.scrollTop = sn.top; st.scrollLeft = sn.left;
+    if (surface.scrollTop !== sn.top) surface.scrollTop = sn.top;
+    if (surface.scrollLeft !== sn.left) surface.scrollLeft = sn.left;
   }
 
   function reveal(line, col = 0) {
@@ -2386,7 +2403,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     id, host, surface, ta,
     get buf() { return active; },
     get state() { return st; },
-    show, clear, focus, relayout, restoreScroll, run: runLineCmd, reveal, refresh, paintStatus,
+    show, clear, focus, relayout, restoreScroll, snapScroll, applyScroll, run: runLineCmd, reveal, refresh, paintStatus,
     markStale, remap, flushSync, syncFromBuffer, destroy,
     find: {
       open: fOpen, close: fClose, step: fStep, incremental: fIncremental,
@@ -2638,7 +2655,21 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
   }
 
   function relayout() { for (const v of views.values()) v.relayout(); }
-  function restoreScroll() { for (const v of views.values()) v.restoreScroll(); }
+  // snap = Map<viewId,{top,left}> from snapshotScroll(); no arg = re-apply every view's saved offsets
+  function restoreScroll(snap) {
+    if (!snap) { for (const v of views.values()) v.restoreScroll(); return; }
+    for (const [id, sn] of snap) views.get(id)?.applyScroll(sn);
+  }
+  // scroll offsets of the visible views, taken BEFORE a DOM move (insertBefore detaches the subtree)
+  function snapshotScroll() {
+    const out = new Map();
+    for (const [id, v] of views) { const sn = v.snapScroll(); if (sn) out.set(id, sn); }
+    return out;
+  }
+  // returns a token; the matching restore (rAF) calls endReparent(token), which only clears for the latest token
+  function beginReparent() { reparenting = true; return ++reparentGen; }
+  function endReparent(gen) { if (gen === reparentGen) reparenting = false; }
+  function relayoutView(id) { views.get(id)?.relayout(); }
 
   function createView(id, host) {
     if (views.has(id) || !host) return false;
@@ -2710,7 +2741,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     createView, destroyView, showIn, clearView, setActiveView, closeIn, release, isDirty,
     show(id) { return activeView ? showIn(activeView.id, id) : false; },
     focus() { activeView?.focus(); },
-    save, saveAll, reset, relayout, restoreScroll,
+    save, saveAll, reset, relayout, restoreScroll, snapshotScroll, beginReparent, endReparent, relayoutView,
     shownIn(viewId) { return views.get(viewId)?.buf?.id ?? null; },
     reveal(line, col) { activeView?.reveal(line, col); },
     run(name) { activeView?.run(name); },

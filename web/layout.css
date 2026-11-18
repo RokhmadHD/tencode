@@ -122,8 +122,12 @@ body {
 .app.zen .egroup .breadcrumb,
 .app.zen .gresizer { display: none; }
 .app.zen .egroup .ed-body { grid-area: 1 / 1; }
+/* nested layouts: only the focused leaf and the branches on its path (.fpath) stay; minimums reset so a path branch
+   (min = sum of ALL its leaves) cannot overflow while one leaf is visible */
+.app.zen .groups .gbranch,
+.app.zen .groups .egroup { min-width: 0; min-height: 0; }
 .app.zen .groups .egroup:not(.focused),
-.app.zen .groups[data-dir] .egroup:not(.focused) { flex: 0 0 0; min-width: 0; min-height: 0; overflow: hidden; visibility: hidden; }
+.app.zen .groups .gbranch:not(.fpath) { flex: 0 0 0; overflow: hidden; visibility: hidden; }
 
 /* ---------- sidebar views ---------- */
 .side-view { display: none; }
@@ -153,41 +157,46 @@ body.dragging[data-drag="row"] { cursor: row-resize; }
 
 /* ---------- editor groups ---------- */
 .groups { position: relative; display: flex; min-width: 0; min-height: 0; overflow: hidden; background: var(--bg-editor); }
-.groups[data-dir="v"] { flex-direction: column; }
-/* --gr = ratio x 1000 (flex-grow; the sum stays far above 1 so all free space is distributed) */
+/* nested split tree: #groups holds ONE node element (.egroup leaf, or .gbranch). A branch is a flex row ('h') or
+   column ('v') of nodes and .gresizer elements; --gr = ratio x 1000 (flex-grow), --mw/--mh = min size of the
+   subtree in px (set by split.js from groups.js minSize) */
+.gbranch { position: relative; display: flex; flex: var(--gr, 1000) 1 0; min-width: var(--mw, 0); min-height: var(--mh, 0); }
+.gbranch[data-dir="h"] { flex-direction: row; }
+.gbranch[data-dir="v"] { flex-direction: column; }
 .egroup {
   position: relative;
   flex: var(--gr, 1000) 1 0;
-  min-width: 240px; min-height: 0;
+  min-width: 240px; min-height: 160px;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: var(--h-tabs) var(--h-breadcrumb) minmax(0, 1fr);
 }
-.groups[data-dir="v"] .egroup { min-width: 0; min-height: 160px; }
 .egroup .tabbar { grid-area: 1 / 1; min-width: 0; overflow-x: auto; overflow-y: hidden; }
 .egroup .breadcrumb { grid-area: 2 / 1; min-width: 0; }
 .egroup .ed-body { grid-area: 3 / 1; position: relative; overflow: hidden; min-width: 0; min-height: 0; }
-/* collapsed = Maximize: the box stays (scroll offsets survive) but takes no room; beats the vertical min-height */
+/* collapsed = Maximize: the box stays (scroll offsets survive) but takes no room; minimums reset everywhere */
+.groups.has-max .gbranch,
+.groups.has-max .egroup { min-width: 0; min-height: 0; }
 .groups .egroup.collapsed,
-.groups[data-dir] .egroup.collapsed { flex: 0 0 0; min-width: 0; min-height: 0; overflow: hidden; visibility: hidden; }
-.groups .gresizer.collapsed { display: none; }
+.groups .gbranch.collapsed { flex: 0 0 0; min-width: 0; min-height: 0; overflow: hidden; visibility: hidden; }
+.groups.has-max .gresizer { display: none; }
 .gresizer { flex: none; position: relative; z-index: 5; outline: none; }
-.groups[data-dir="h"] > .gresizer { width: 4px; cursor: col-resize; }
-.groups[data-dir="v"] > .gresizer { height: 4px; cursor: row-resize; }
+.gbranch[data-dir="h"] > .gresizer { width: 4px; cursor: col-resize; }
+.gbranch[data-dir="v"] > .gresizer { height: 4px; cursor: row-resize; }
 .gresizer::after { content: ""; position: absolute; inset: -3px; }
 .gresizer::before {
   content: ""; position: absolute; background: var(--border);
   transition: background var(--t-fast) var(--ease);
 }
-.groups[data-dir="h"] > .gresizer::before { top: 0; bottom: 0; left: 1px; width: 1px; }
-.groups[data-dir="v"] > .gresizer::before { left: 0; right: 0; top: 1px; height: 1px; }
+.gbranch[data-dir="h"] > .gresizer::before { top: 0; bottom: 0; left: 1px; width: 1px; }
+.gbranch[data-dir="v"] > .gresizer::before { left: 0; right: 0; top: 1px; height: 1px; }
 .gresizer:hover::before, .gresizer:focus-visible::before, .gresizer.dragging::before { background: var(--accent-dim); }
-.groups[data-dir="h"] > .gresizer:hover::before,
-.groups[data-dir="h"] > .gresizer:focus-visible::before,
-.groups[data-dir="h"] > .gresizer.dragging::before { left: 0; width: 3px; }
-.groups[data-dir="v"] > .gresizer:hover::before,
-.groups[data-dir="v"] > .gresizer:focus-visible::before,
-.groups[data-dir="v"] > .gresizer.dragging::before { top: 0; height: 3px; }
+.gbranch[data-dir="h"] > .gresizer:hover::before,
+.gbranch[data-dir="h"] > .gresizer:focus-visible::before,
+.gbranch[data-dir="h"] > .gresizer.dragging::before { left: 0; width: 3px; }
+.gbranch[data-dir="v"] > .gresizer:hover::before,
+.gbranch[data-dir="v"] > .gresizer:focus-visible::before,
+.gbranch[data-dir="v"] > .gresizer.dragging::before { top: 0; height: 3px; }
 body.dragging[data-drag="tab"] { cursor: grabbing; }
 /* no-guides toggle (Settings → Editor) */
 .no-guides .lc { background-image: none !important; }

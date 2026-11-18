@@ -62,6 +62,10 @@ pub struct SessionData {
     pub ratios: serde_json::Value,
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub dir: serde_json::Value,
+    /// v3 nested split tree (leaf `{tabs, active}` / branch `{dir, children, ratios}`), raw JSON like `groups`.
+    /// Without this field serde would drop it on `save_session`.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub tree: serde_json::Value,
 }
 
 /// Canonical root of the opened workspace; every file operation is confined to it.
@@ -1241,6 +1245,33 @@ mod tests {
         // old files stay byte-compatible: new fields are not written when absent
         let out = serde_json::to_string(&s).unwrap();
         assert!(!out.contains("groups") && !out.contains("ratios"));
+    }
+
+    #[test]
+    fn session_v3_round_trips_tree() {
+        let raw = r#"{"version":3,"tree":{"dir":"h","children":[{"tabs":["/a"],"active":0},{"dir":"v","children":[{"tabs":["/b"],"active":0},{"tabs":["/c"],"active":0}],"ratios":[0.3,0.7]}],"ratios":[0.4,0.6]},"activeGroup":2,"tabs":["/c"],"activeTab":0,"groups":[{"tabs":["/a"],"active":0},{"tabs":["/b"],"active":0},{"tabs":["/c"],"active":0}],"dir":"h","ratios":[0.34,0.33,0.33]}"#;
+        let s = parse_session(raw).unwrap();
+        assert!(s.tree.is_object());
+        let back: serde_json::Value = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        let orig: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(back, orig);
+    }
+
+    #[test]
+    fn session_v2_does_not_gain_tree() {
+        let s = parse_session(r#"{"version":2,"tabs":["/a"],"activeTab":0,"groups":[{"tabs":["/a"],"active":0}],"dir":"h"}"#).unwrap();
+        assert!(s.tree.is_null());
+        assert!(!serde_json::to_string(&s).unwrap().contains("tree"));
+    }
+
+    #[test]
+    fn session_garbage_tree_still_deserializes() {
+        for tree in ["5", "[1,2]", "\"x\"", "{\"dir\":3}", "true"] {
+            let raw = format!(r#"{{"version":3,"tabs":["/a"],"activeTab":0,"tree":{}}}"#, tree);
+            let s = parse_session(&raw).unwrap();
+            assert_eq!(s.tabs, vec!["/a"]);
+            assert!(!s.tree.is_null());
+        }
     }
 
     #[test]

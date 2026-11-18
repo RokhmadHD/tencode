@@ -6,8 +6,9 @@
      Split.init({ crumbsFor, iconFor, onChange, onNotice, onLayout })
      Split.openTab / activate / closeTab / retab / rekey / closeUnder / reset
      Split.splitRight / splitDown / closeGroup / focusNext / focusPrev / focusGroup(n)
-     Split.moveTabNext / toggleMaximize / equalize / toggleOrientation / grow / shrink
-     Split.toSession / restore / ensureViews
+     Split.moveTabNext / moveTabDir(edge) / focusDir(edge) / toggleMaximize / equalize / toggleOrientation / grow / shrink
+     Split.toSession / restore / ensureViews / debugTree
+   Layout = a split tree (groups.js): nested .gbranch flex boxes, a .gresizer between siblings of each branch.
 
    A group record has `hasView: false` until ensureViews() ran while #groups was
    visible (boot, or coming back from Settings/Welcome); until then every
@@ -33,6 +34,7 @@
   let clamped = false;               // capacity clamp ran once with a real size
   let savedDesc = null;              // session groups as saved, until the first layout/tab change
   let wasVisible = true;
+  let restoreOnShow = false;         // a group element moved while #groups was hidden: re-apply saved scroll when shown
   let suppressClickUntil = 0;
   let dragAC = null;                 // AbortController of an active tab drag
   let dropInd = null;
@@ -176,45 +178,184 @@
 
   /* ------------------------------------------------------- DOM structure */
 
-  function applyRatios() {
-    M.ratios.forEach((r, i) => {
-      const rec = recs.get(M.groups[i].id);
-      if (rec) rec.el.style.setProperty('--gr', String(Math.round(r * 1e6) / 1000));
+  /* ------------------------------------------------------- DOM structure */
+
+  // The split tree is mirrored by nested flex boxes: #groups holds ONE node element (a leaf's .egroup, or a
+  // branch's .gbranch) plus .drop-ind. Branch elements are cached per branch object; leaf elements are rec.el.
+  // Existing elements are MOVED (insertBefore), never recreated, so every editor view keeps its DOM.
+  const branchEls = new WeakMap();   // branch -> { el, rs: [resizer elements] }
+
+  function branchOf(node) {
+    let b = branchEls.get(node);
+    if (!b) {
+      const el = document.createElement('div');
+      el.className = 'gbranch';
+      b = { el, rs: [] };
+      branchEls.set(node, b);
+    }
+    return b;
+  }
+  const nodeEl = (node) => (G.isBranch(node) ? branchOf(node).el : recs.get(node.id).el);
+
+  // wanted child list of every branch element (children first); returns the element for `node`
+  function planNode(node, plan) {
+    if (!G.isBranch(node)) return recs.get(node.id).el;
+    const b = branchOf(node);
+    const want = [];
+    node.children.forEach((c, i) => {
+      if (i > 0) {
+        if (!b.rs[i - 1]) b.rs[i - 1] = makeResizer(node);
+        b.rs[i - 1].dataset.i = String(i - 1);
+        want.push(b.rs[i - 1]);
+      }
+      want.push(planNode(c, plan));
     });
+    b.rs.length = node.children.length - 1;
+    plan.push({ parent: b.el, want });
+    return b.el;
   }
 
-  // groups in model order with a resizer between each pair; existing group nodes are never moved
+  // dry run of applyPlan: will an element that is already in the page change parent or position?
+  function willMove(plan, rootEl) {
+    let moved = rootEl.isConnected && rootEl.parentNode !== groupsEl;
+    for (const { parent, want } of plan) {
+      const set = new Set(want);
+      const cur = [...parent.children].filter((c) => set.has(c));
+      want.forEach((w, k) => {
+        if (cur[k] === w) return;
+        const at = cur.indexOf(w);
+        if (at >= 0) cur.splice(at, 1);
+        cur.splice(k, 0, w);
+        if (w.isConnected && !w.classList.contains('gresizer')) moved = true;
+      });
+    }
+    return moved;
+  }
+
+  // O(groups): drop stale children first, then insert only what is out of place
+  function applyPlan(plan, rootEl) {
+    for (const { parent, want } of plan) {
+      const set = new Set(want);
+      for (const c of [...parent.children]) if (!set.has(c)) c.remove();
+      want.forEach((w, k) => { if (parent.children[k] !== w) parent.insertBefore(w, parent.children[k] || null); });
+    }
+    // top level: only the node element is managed; .drop-ind and anything else stays
+    for (const c of [...groupsEl.children]) if (c !== rootEl && c !== dropInd && (c.classList.contains('egroup') || c.classList.contains('gbranch'))) c.remove();
+    if (rootEl.parentNode !== groupsEl) groupsEl.insertBefore(rootEl, groupsEl.firstChild);
+  }
+
+  const pct = (r) => String(Math.round(r * 1e6) / 1000);
+
+  // --gr (flex-grow), --mw/--mh (subtree minimums), data-dir, resizer ARIA
+  function applyRatios() {
+    nodeEl(M.root).style.setProperty('--gr', '1000');
+    const walk = (n) => {
+      if (!G.isBranch(n)) return;
+      const b = branchOf(n);
+      const ms = G.minSize(n);
+      b.el.dataset.dir = n.dir;
+      b.el.style.setProperty('--mw', `${ms.w}px`);
+      b.el.style.setProperty('--mh', `${ms.h}px`);
+      n.children.forEach((c, i) => nodeEl(c).style.setProperty('--gr', pct(n.ratios[i])));
+      b.rs.forEach((r, i) => {
+        r.setAttribute('aria-orientation', n.dir === 'h' ? 'vertical' : 'horizontal');
+        r.setAttribute('aria-valuenow', String(Math.round((n.ratios[i] || 0) * 100)));
+      });
+      n.children.forEach(walk);
+    };
+    walk(M.root);
+  }
+
+  // groups of the tree in the DOM; existing group elements are moved, not recreated
   function syncDom() {
     for (const [gid] of recs) if (!G.grp(M, gid)) destroyRec(gid);
     for (const g of M.groups) if (!recs.has(g.id)) makeRec(g.id);
-    groupsEl.querySelectorAll(':scope > .gresizer').forEach((r) => r.remove());
-    groupsEl.dataset.dir = M.dir;
-    let prev = null;
-    M.groups.forEach((g, i) => {
-      const rec = recs.get(g.id);
-      if (i > 0) {
-        const rs = makeResizer(i - 1);
-        groupsEl.insertBefore(rs, prev.nextSibling);
-        prev = rs;
+    const plan = [];
+    const rootEl = planNode(M.root, plan);
+    const eng = E();
+    const moved = willMove(plan, rootEl);
+    let snap = null, token = 0, focusKind = 'none', find = null;
+    if (moved && eng?.snapshotScroll) {
+      // a DOM move drops scroll offsets and focus of the moved subtree: remember them first
+      const ae = document.activeElement;
+      if (ae && groupsEl.contains(ae)) {
+        if (ae.tagName === 'TEXTAREA') focusKind = 'editor';
+        else if (ae.closest?.('#find-widget')) { focusKind = 'find'; find = { el: ae, s: ae.selectionStart, e: ae.selectionEnd }; }
       }
-      if (rec.el.parentNode !== groupsEl) groupsEl.insertBefore(rec.el, prev ? prev.nextSibling : groupsEl.firstChild);
-      prev = rec.el;
-    });
+      snap = eng.snapshotScroll();
+      token = eng.beginReparent();
+    }
+    applyPlan(plan, rootEl);
+    if (moved && !isVisible()) restoreOnShow = true;
     applyRatios();
     paintFocus();
     applyMax();
+    if (snap) {
+      groupsEl.getBoundingClientRect();           // force layout so the surfaces have their size again
+      eng.restoreScroll(snap);
+      if (focusKind === 'editor') focusEditor();
+      rAF(() => {
+        eng.restoreScroll(snap);
+        eng.endReparent(token);
+        // find input: refocus once the command is done and only if nothing else took the focus. The widget lives in
+        // the active leaf by then; focusing it earlier would make its old leaf the active group again (focusin).
+        if (focusKind === 'find' && find.el.isConnected && (!document.activeElement || document.activeElement === document.body)) {
+          find.el.focus({ preventScroll: true });
+          try { find.el.setSelectionRange(find.s, find.e); } catch { /* not a text input */ }
+        }
+      });
+    }
   }
 
   function paintFocus() {
     for (const [gid, rec] of recs) rec.el.classList.toggle('focused', gid === M.activeGroup);
+    const walk = (n) => {
+      if (!G.isBranch(n)) return;
+      branchOf(n).el.classList.toggle('fpath', G.containsGroup(n, M.activeGroup));
+      n.children.forEach(walk);
+    };
+    walk(M.root);
+  }
+
+  // leaf size/parent before a layout change; relayoutDelta() then relays out only the views that changed
+  function snapRects() {
+    const out = new Map();
+    for (const [gid, rec] of recs) {
+      if (!rec.hasView) continue;
+      const r = rec.el.getBoundingClientRect();
+      out.set(gid, { w: r.width, h: r.height, p: rec.el.parentNode });
+    }
+    return out;
+  }
+  function relayoutDelta(before) {
+    rAF(() => {
+      const eng = E();
+      if (!eng?.relayoutView) return;
+      for (const [gid, rec] of recs) {
+        if (!rec.hasView) continue;
+        const r = rec.el.getBoundingClientRect();
+        if (!(r.width > 0 && r.height > 0)) continue;
+        const b = before && before.get(gid);
+        if (!b || Math.abs(b.w - r.width) > 0.5 || Math.abs(b.h - r.height) > 0.5 || b.p !== rec.el.parentNode) eng.relayoutView(gid);
+      }
+    });
+  }
+
+  // read-only snapshot of model and DOM nesting (tests: the DOM must mirror the model)
+  function debugTree() {
+    const m = (n) => (G.isBranch(n) ? { dir: n.dir, children: n.children.map(m) } : n.id);
+    const d = (el) => {
+      if (el.classList.contains('gbranch')) {
+        return { dir: el.dataset.dir, children: [...el.children].filter((c) => !c.classList.contains('gresizer')).map(d) };
+      }
+      return el.dataset.g;
+    };
+    const top = [...groupsEl.children].find((c) => c.classList.contains('egroup') || c.classList.contains('gbranch'));
+    return { model: m(M.root), dom: top ? d(top) : null };
   }
 
   /* --------------------------------------------------------------- views */
 
-  const groupsSize = () => {
-    const r = groupsEl.getBoundingClientRect();
-    return M.dir === 'v' ? r.height : r.width;
-  };
   const isVisible = () => groupsEl.getClientRects().length > 0;
 
   // create the editor view of every group that has none yet (idempotent; no-op while hidden)
@@ -224,11 +365,11 @@
     const eng = E();
     if (!eng) return;
     if (!clamped) {
-      const size = groupsSize();
-      if (size > 0) {
+      const area = groupsEl.getBoundingClientRect();
+      if (area.width > 0 && area.height > 0) {
         clamped = true;
         const before = G.toSession(M);
-        if (G.clampOnShown(M, size, M.dir).merged) {
+        if (G.clampToRect(M, area.width, area.height).merged) {
           savedDesc = G.fromSession(before);   // keep the layout as saved until the user changes it
           syncDom();
           renderAllGroups();
@@ -245,7 +386,7 @@
     }
     const act = recs.get(M.activeGroup);
     if (act && act.hasView) eng.setActiveView(M.activeGroup);
-    if (!wasVisible) { wasVisible = true; eng.restoreScroll?.(); relayoutSoon(); }
+    if (!wasVisible || restoreOnShow) { wasVisible = true; restoreOnShow = false; eng.restoreScroll?.(); relayoutSoon(); }
     paintFocus();
   }
 
@@ -272,7 +413,7 @@
     if (!g) return false;
     const changed = M.activeGroup !== gid;
     if (changed) G.setActiveGroup(M, gid);
-    if (maxGid && maxGid !== gid) { maxGid = gid; applyMax(); }
+    if (maxGid && maxGid !== gid) { maxGid = gid; applyMax(); relayoutSoon(); }
     paintFocus();
     const rec = recs.get(gid);
     if (rec && rec.hasView) E()?.setActiveView(gid);
@@ -403,22 +544,40 @@
 
   /* ------------------------------------------------------ group commands */
 
-  const roomFor = (n, dir) => {
+  const EDGE_DIR = { left: 'h', right: 'h', top: 'v', bottom: 'v' };
+  const isZen = () => document.getElementById('app')?.classList.contains('zen');
+
+  // Layout-changing commands are refused while a group is maximized (notice A) or in Zen mode (notice B)
+  function layoutAllowed() {
+    if (maxGid) { notice('Restore the maximized group first'); return false; }
+    if (isZen()) { notice('Exit Zen mode to change layout'); return false; }
+    return true;
+  }
+
+  // px size of a group element (null while hidden / collapsed)
+  function leafSize(gid) {
+    const r = recs.get(gid)?.el.getBoundingClientRect();
+    return r && r.width > 0 && r.height > 0 ? { w: r.width, h: r.height } : null;
+  }
+  function domRects() {
+    const out = new Map();
+    for (const [gid, rec] of recs) { const r = rec.el.getBoundingClientRect(); out.set(gid, r); }
+    return out;
+  }
+  function areaSize() {
     const r = groupsEl.getBoundingClientRect();
-    const size = dir === 'v' ? r.height : r.width;
-    return !(size > 0) || n <= G.capacity(size, dir);
-  };
+    return r.width > 0 && r.height > 0 ? { w: r.width, h: r.height } : null;
+  }
+
+  const splitNotice = (why) => notice(why === 'max' ? 'Maximum of 4 editor groups' : 'Not enough room for another group');
 
   function split(dir) {
     const a = modelGroup(M.activeGroup);
     if (!a || !a.active) { notice('Open a file first'); return false; }
-    if (maxGid || isZen()) { notice('Exit Zen mode to change layout'); return false; }
-    if (M.groups.length >= G.MAX_GROUPS) { notice('Maximum of 4 editor groups'); return false; }
-    if (M.groups.length >= 2 && M.dir !== dir) {
-      notice(`Layout is ${M.dir === 'h' ? 'horizontal' : 'vertical'}; use Toggle Layout Orientation`);
-      return false;
-    }
-    if (!roomFor(M.groups.length + 1, dir)) { notice('Not enough room for another group'); return false; }
+    if (!layoutAllowed()) return false;
+    const why = G.canSplitLeaf(M, M.activeGroup, dir, leafSize(M.activeGroup));
+    if (why) { splitNotice(why); return false; }
+    const before = snapRects();
     const src = M.activeGroup;
     const r = G.splitGroup(M, src, dir);
     if (r.error) { notice(r.error === 'empty' ? 'Open a file first' : 'Cannot split here'); return false; }
@@ -428,9 +587,8 @@
     renderGroup(rec);
     ensureViewsNow(rec, src);
     renderAllGroups();
-    const view = rec.hasView;
-    if (view) E().setActiveView(r.gid);
-    relayoutSoon();
+    if (rec.hasView) E().setActiveView(r.gid);
+    relayoutDelta(before);
     focusEditor();
     opts.onChange();
     return true;
@@ -444,11 +602,10 @@
     showActive(rec, from);
   }
 
-  const isZen = () => document.getElementById('app')?.classList.contains('zen');
-
   function closeGroup(gid = M.activeGroup) {
     if (isZen()) { notice('Exit Zen mode to change layout'); return false; }
     if (M.groups.length < 2) { notice('Only one editor group'); return false; }
+    const before = snapRects();
     const r = G.closeGroup(M, gid);
     if (r.error) return false;
     layoutChanged();
@@ -459,13 +616,13 @@
     if (t) showActive(t);
     const a = activeRec();
     if (a && a.hasView) E()?.setActiveView(a.gid);
-    relayoutSoon();
+    relayoutDelta(before);
     focusEditor();
     opts.onChange();
     return true;
   }
 
-  // active tab of the active group -> next group (a lone group splits instead)
+  // active tab of the active group -> next group in depth-first order (a lone group splits instead)
   function moveTabNext() {
     const gid = M.activeGroup;
     const g = modelGroup(gid);
@@ -473,11 +630,36 @@
     if (isZen()) { notice('Exit Zen mode to change layout'); return false; }
     if (M.groups.length === 1) {
       if (g.tabs.length < 2) { notice('Nothing to move'); return false; }
-      if (!roomFor(2, 'h')) { notice('Not enough room for another group'); return false; }
+      const why = G.canSplitLeaf(M, gid, 'h', leafSize(gid));
+      if (why) { splitNotice(why); return false; }
       return splitTabAt(gid, g.active, gid, 'right');
     }
     const to = G.cycleGroup(M, 1);
     return moveTabTo(gid, to, g.active, -1);
+  }
+
+  // active tab -> the neighbouring group on `edge`; no neighbour: split a new group off on that edge
+  function moveTabDir(edge) {
+    const gid = M.activeGroup;
+    const g = modelGroup(gid);
+    if (!g || !g.active || !EDGE_DIR[edge]) { notice('Nothing to move'); return false; }
+    if (!layoutAllowed()) return false;
+    const to = G.neighbor(M, gid, edge, domRects());
+    if (to) return moveTabTo(gid, to, g.active, -1);
+    if (g.tabs.length < 2) { notice('Nothing to move'); return false; }
+    const why = G.canSplitLeaf(M, gid, EDGE_DIR[edge], leafSize(gid));
+    if (why) { splitNotice(why); return false; }
+    return splitTabAt(gid, g.active, gid, edge);
+  }
+
+  // focus the group next to the active one by geometry (no wraparound)
+  function focusDir(edge) {
+    if (!EDGE_DIR[edge]) return false;
+    if (maxGid) { notice('Restore the maximized group first'); return false; }
+    if (isZen()) return false;
+    const to = G.neighbor(M, M.activeGroup, edge, domRects());
+    if (!to) return false;
+    return setActiveGroup(to, { focus: true });
   }
 
   function moveTabTo(from, to, id, index) {
@@ -490,6 +672,7 @@
       opts.onChange();
       return true;
     }
+    const before = snapRects();
     const r = G.moveTab(M, from, to, id, index);
     layoutChanged();
     if (r.collapsedFrom) { endMax(); syncDom(); }
@@ -499,18 +682,19 @@
     renderAllGroups();
     if (tr.hasView) E()?.setActiveView(to);
     paintFocus();
-    if (r.collapsedFrom) relayoutSoon();
+    if (r.collapsedFrom) relayoutDelta(before);
     focusEditor();
     opts.onChange();
     return true;
   }
 
-  // drag a tab onto a group edge: it moves into a new group before/after the target group
+  // drag a tab onto a group edge: it moves into a new group on that edge of the target group
   function splitTabAt(from, id, target, edge) {
+    if (!layoutAllowed()) return false;
+    const before = snapRects();
     const r = G.splitTabAt(M, from, id, target, edge);
     if (r.error) { if (r.error !== 'single') notice(r.error === 'max' ? 'Maximum of 4 editor groups' : 'Cannot split here'); return false; }
     layoutChanged();
-    endMax();
     syncDom();
     const rec = recs.get(r.gid);
     renderGroup(rec);
@@ -519,7 +703,7 @@
     if (fr) { renderGroup(fr); showActive(fr); E()?.closeIn(from, id); }
     renderAllGroups();
     if (rec.hasView) E().setActiveView(r.gid);
-    relayoutSoon();
+    relayoutDelta(before);
     focusEditor();
     opts.onChange();
     return true;
@@ -528,8 +712,15 @@
   /* ---------------------------------------------------- maximize / layout */
 
   function applyMax() {
+    if (maxGid && !G.grp(M, maxGid)) maxGid = null;     // the maximized group is gone
+    groupsEl.classList.toggle('has-max', !!maxGid);
     for (const [gid, rec] of recs) rec.el.classList.toggle('collapsed', !!maxGid && gid !== maxGid);
-    groupsEl.querySelectorAll(':scope > .gresizer').forEach((r) => r.classList.toggle('collapsed', !!maxGid));
+    const walk = (n) => {
+      if (!G.isBranch(n)) return;
+      branchOf(n).el.classList.toggle('collapsed', !!maxGid && !G.containsGroup(n, maxGid));
+      n.children.forEach(walk);
+    };
+    walk(M.root);
   }
   function endMax() { if (maxGid) { maxGid = null; applyMax(); relayoutSoon(); } }
 
@@ -543,99 +734,102 @@
     return true;
   }
 
+  // Equalize Group Sizes: every branch
   function equalize() {
     if (M.groups.length < 2) return false;
-    M.ratios = G.equalRatios(M.groups.length);
+    if (!layoutAllowed()) return false;
+    G.equalizeAll(M);
     layoutChanged();
     applyRatios();
+    updateAria();
     return true;
   }
 
-  function toggleOrientation() {
-    if (isZen()) { notice('Exit Zen mode to change layout'); return false; }
-    const next = M.dir === 'v' ? 'h' : 'v';
-    if (M.groups.length > 1) {
-      const r = groupsEl.getBoundingClientRect();
-      const size = next === 'v' ? r.height : r.width;
-      if (size > 0 && M.groups.length > G.capacity(size, next)) { notice('Not enough room for this layout'); return false; }
-    }
-    G.toggleDir(M);
+  // double click / Enter on a resizer: only that branch
+  function equalizeBranch(branch) {
+    if (!layoutAllowed()) return false;
+    G.equalize(M, branch);
     layoutChanged();
-    endMax();
-    syncDom();
-    relayoutSoon();
+    applyRatios();
+    updateAria();
     return true;
   }
 
-  // keyboard resize of the active group: move its far edge (near edge for the last group)
+  // Toggle Layout Orientation = rotate the active group's split: its parent branch (and everything below it) flips
+  function toggleOrientation() {
+    if (!layoutAllowed()) return false;
+    const before = snapRects();
+    const r = G.flipOrientation(M, M.activeGroup, areaSize());
+    if (r.error === 'single') { notice('Only one editor group'); return false; }
+    if (r.error === 'room') { notice('Not enough room for this layout'); return false; }
+    if (r.error) return false;
+    layoutChanged();
+    syncDom();
+    relayoutDelta(before);
+    return true;
+  }
+
+  // keyboard resize of the active group inside its direct parent branch: move its far edge (near edge for the last child)
   function nudge(deltaPx) {
-    const i = G.gi(M, M.activeGroup);
-    if (M.groups.length < 2 || i < 0) return false;
-    const b = i === M.groups.length - 1 ? i - 1 : i;
-    const sign = i === M.groups.length - 1 ? -1 : 1;
-    return resizeBy(b, sign * deltaPx);
+    if (!layoutAllowed()) return false;
+    const leaf = modelGroup(M.activeGroup);
+    const p = leaf && G.parentOf(M, leaf);
+    if (!p) return false;
+    const last = p.index === p.parent.children.length - 1;
+    return resizeBy(p.parent, last ? p.index - 1 : p.index, last ? -deltaPx : deltaPx);
   }
   const grow = () => nudge(KEY_STEP_BIG);
   const shrink = () => nudge(-KEY_STEP_BIG);
 
-  const minPx = () => (M.dir === 'v' ? G.MIN_H : G.MIN_W);
-  const sizesPx = () => M.groups.map((g) => {
-    const r = recs.get(g.id).el.getBoundingClientRect();
-    return M.dir === 'v' ? r.height : r.width;
-  });
+  const childSizes = (b) => b.children.map((c) => { const r = nodeEl(c).getBoundingClientRect(); return b.dir === 'h' ? r.width : r.height; });
+  const childMins = (b) => b.children.map((c) => { const s = G.minSize(c); return b.dir === 'h' ? s.w : s.h; });
 
-  function resizeBy(boundary, deltaPx) {
-    const sizes = sizesPx();
-    const out = G.resizeBoundary(sizes, boundary, deltaPx, minPx());
-    M.ratios = G.ratiosFromPx(out);
+  function resizeBy(branch, boundary, deltaPx) {
+    const out = G.resizeBoundary(childSizes(branch), boundary, deltaPx, childMins(branch));
+    G.setBranchRatios(branch, G.ratiosFromPx(out));
     applyRatios();
     layoutChanged();
-    updateAria();
     return true;
   }
 
   /* ------------------------------------------------------------ resizers */
 
-  function makeResizer(i) {
+  // one resizer per pair of siblings of a branch; the pair index lives in dataset.i
+  function makeResizer(branch) {
     const r = document.createElement('div');
     r.className = 'gresizer';
     r.tabIndex = 0;
     r.setAttribute('role', 'separator');
-    r.setAttribute('aria-orientation', M.dir === 'h' ? 'vertical' : 'horizontal');
     r.setAttribute('aria-label', 'Resize editor groups');
-    r.dataset.i = String(i);
     r.setAttribute('aria-valuemin', '0');
     r.setAttribute('aria-valuemax', '100');
-    r.setAttribute('aria-valuenow', String(Math.round((M.ratios[i] || 0) * 100)));
-    r.addEventListener('pointerdown', (e) => startResize(e, r, i));
-    r.addEventListener('dblclick', () => equalize());
+    r.addEventListener('pointerdown', (e) => startResize(e, r, branch));
+    r.addEventListener('dblclick', () => equalizeBranch(branch));
     r.addEventListener('keydown', (e) => {
-      const horizontal = M.dir === 'h';
+      const horizontal = branch.dir === 'h';
       const step = e.shiftKey ? KEY_STEP_BIG : KEY_STEP;
       let d = 0;
-      if (e.key === 'Enter') { e.preventDefault(); equalize(); return; }
+      if (e.key === 'Enter') { e.preventDefault(); equalizeBranch(branch); return; }
       if (horizontal && e.key === 'ArrowLeft') d = -step;
       else if (horizontal && e.key === 'ArrowRight') d = step;
       else if (!horizontal && e.key === 'ArrowUp') d = -step;
       else if (!horizontal && e.key === 'ArrowDown') d = step;
       else return;
       e.preventDefault();
-      resizeBy(i, d);
+      resizeBy(branch, Number(r.dataset.i), d);
     });
     return r;
   }
 
-  function updateAria() {
-    groupsEl.querySelectorAll(':scope > .gresizer').forEach((r) => {
-      r.setAttribute('aria-valuenow', String(Math.round((M.ratios[Number(r.dataset.i)] || 0) * 100)));
-    });
-  }
+  function updateAria() { applyRatios(); }
 
-  function startResize(e, handle, i) {
+  function startResize(e, handle, branch) {
     if (e.button !== 0) return;
     e.preventDefault();
-    const sizes = sizesPx();
-    const horizontal = M.dir === 'h';
+    const i = Number(handle.dataset.i);
+    const sizes = childSizes(branch);
+    const mins = childMins(branch);
+    const horizontal = branch.dir === 'h';
     const start = horizontal ? e.clientX : e.clientY;
     const total = sizes.reduce((a, b) => a + b, 0);
     let last = sizes;
@@ -647,17 +841,16 @@
     const sig = { signal: ac.signal };
     const move = (ev) => {
       const d = (horizontal ? ev.clientX : ev.clientY) - start;
-      last = G.resizeBoundary(sizes, i, d, minPx());
-      last.forEach((px, k) => recs.get(M.groups[k].id).el.style.setProperty('--gr', String(Math.round((px / total) * 1e6) / 1000)));
+      last = G.resizeBoundary(sizes, i, d, mins);
+      last.forEach((px, k) => nodeEl(branch.children[k]).style.setProperty('--gr', pct(px / total)));
     };
     const end = () => {
       ac.abort();
       handle.classList.remove('dragging');
       document.body.classList.remove('dragging');
       delete document.body.dataset.drag;
-      M.ratios = G.ratiosFromPx(last);
+      G.setBranchRatios(branch, G.ratiosFromPx(last));
       applyRatios();
-      updateAria();
       layoutChanged();
     };
     handle.addEventListener('pointermove', move, sig);
@@ -679,11 +872,6 @@
 
   function dropContext(fromGid) {
     const tabbars = [], bodies = [];
-    const r = groupsEl.getBoundingClientRect();
-    const cap = {
-      h: r.width > 0 ? G.capacity(r.width, 'h') : G.MAX_GROUPS,
-      v: r.height > 0 ? G.capacity(r.height, 'v') : G.MAX_GROUPS,
-    };
     const canSplit = !maxGid && !isZen();
     const fromTabs = modelGroup(fromGid)?.tabs.length ?? 0;
     for (const g of M.groups) {
@@ -692,15 +880,20 @@
       const tr = rec.tabbar.getBoundingClientRect();
       const mids = [...rec.tabbar.children].map((t) => { const b = t.getBoundingClientRect(); return b.left + b.width / 2; });
       tabbars.push({ gid: g.id, rect: tr, mids });
-      const edges = G.dropEdges({ n: M.groups.length, dir: M.dir, fromTabs, isSource: g.id === fromGid, cap, canSplit });
-      bodies.push({ gid: g.id, rect: rec.body.getBoundingClientRect(), edges });
+      // every leaf offers every edge whose split fits that leaf (and the group cap), whatever the other groups look like
+      const lr = rec.el.getBoundingClientRect();
+      const q = { n: M.groups.length, fromTabs, isSource: g.id === fromGid };
+      const edges = G.dropEdges({ ...q, leafW: lr.width, leafH: lr.height, canSplit });
+      // refused edges are reported on drop ("not enough room"), except the silent own-edge no-op
+      const denied = canSplit && G.splitDenyReason(q) !== 'self' ? ['left', 'right', 'top', 'bottom'].filter((e) => !edges.includes(e)) : [];
+      bodies.push({ gid: g.id, rect: rec.body.getBoundingClientRect(), edges, denied });
     }
     return { tabbars, bodies, fromGid };
   }
 
   function showIndicator(t, ctx) {
     const ind = ensureDropInd();
-    if (!t) { ind.classList.remove('on'); return; }
+    if (!t || (t.kind === 'body' && t.gid === ctx.fromGid)) { ind.classList.remove('on'); return; }
     const base = groupsEl.getBoundingClientRect();
     ind.dataset.kind = t.kind === 'tab' ? 'tab' : 'zone';
     ind.classList.add('on');
@@ -791,7 +984,13 @@
   function drop(fromGid, id, t) {
     if (!G.grp(M, fromGid) || !modelGroup(fromGid).tabs.includes(id)) return;
     if (t.kind === 'tab') moveTabTo(fromGid, t.gid, id, t.index);
-    else if (t.kind === 'body') moveTabTo(fromGid, t.gid, id, -1);
+    else if (t.kind === 'body') {
+      if (t.denied) {
+        const why = G.splitDenyReason({ n: M.groups.length, fromTabs: modelGroup(fromGid).tabs.length, isSource: t.gid === fromGid });
+        notice(why === 'max' ? 'Maximum of 4 editor groups' : 'Not enough room to split here');
+      }
+      if (t.gid !== fromGid) moveTabTo(fromGid, t.gid, id, -1);
+    }
     else if (t.kind === 'split') splitTabAt(fromGid, id, t.gid, t.edge);
   }
 
@@ -801,7 +1000,7 @@
 
   function teardown() {
     for (const gid of [...recs.keys()]) destroyRec(gid);
-    groupsEl.querySelectorAll(':scope > .gresizer').forEach((r) => r.remove());
+    for (const c of [...groupsEl.children]) if (c !== dropInd) c.remove();
     maxGid = null;
   }
 
@@ -842,7 +1041,8 @@
     splitRight: () => split('h'), splitDown: () => split('v'), closeGroup,
     focusNext: () => focusNext(1), focusPrev: () => focusNext(-1), focusGroup,
     moveTabNext, toggleMaximize, equalize, toggleOrientation, grow, shrink,
-    setActiveGroup, focusEditor,
+    moveTabDir, focusDir,
+    setActiveGroup, focusEditor, debugTree,
     // queries
     tabIds: () => G.allIds(M),
     hasTab: (id) => G.holders(M, id) > 0,

@@ -9,14 +9,15 @@ A minimal Tauri 2 code editor — the code is the hero, the chrome disappears.
 - Command palette for fast actions
 - Zen mode (chrome fades out, only the buffer remains)
 - Frameless window with a custom draggable titlebar
-- Split editor: up to 4 editor groups side by side (or stacked), each with its own tab bar, breadcrumb, caret and
+- Split editor: up to 4 editor groups in a nested split layout (any group can be split in any direction, e.g. the left group top/bottom while the right one stays whole), each with its own tab bar, breadcrumb, caret and
   scroll. The same file in two groups is one shared buffer (live mirror, one undo stack, one dirty flag).
   `Ctrl+\` split right, `Ctrl+Shift+\` move the active tab to the next group, `Ctrl+1..4` focus group N,
   `F6` / `Shift+F6` next / previous group. Drag a tab onto another tab bar, onto another group's body (center = move), or onto the
   left/right/top/bottom part of a group's body to open a new group on that side (a translucent overlay previews the
-  zone; with 2+ groups only edges along the layout axis are offered). The tab strip scrolls with the mouse wheel. Drag the divider to resize (min 240 px), double-click it to equalize.
-  Palette (`Editor Groups`): Split Down, Close Group, Maximize, Equalize, Toggle Orientation, Increase / Decrease
-  Group Size. Layout is saved in `.tencode/session.json` (old sessions load into one group).
+  half the new group takes). Every group offers every edge whose split fits (240 px wide / 160 px tall per group, 4 groups max); if not, dropping on that band shows "Not enough room to split here". The tab strip scrolls with the mouse wheel. Every branch has its own dividers: drag to resize (min 240 px wide / 160 px tall), double-click or Enter equalizes that branch, arrows resize.
+  `Ctrl+Alt+Arrow` (`Cmd+Alt+Arrow` on macOS) focuses the neighbouring group by geometry (best effort: GNOME/XFCE/MATE bind it to workspace switching; use the palette entries Focus Group Left/Right/Up/Down there).
+  Palette (`Editor Groups`): Move Tab to Left/Right/Up/Down Group, Split Down, Close Group, Maximize, Equalize, Toggle Layout Orientation (rotates the active group's split), Increase / Decrease
+  Group Size. Layout is saved in `.tencode/session.json` as a v3 tree (v1 and v2 sessions still load).
   With a keyboard layout where `\` needs AltGr, use the palette entry "Split Editor Right".
   In the terminal, only `Ctrl+1` and `F6` reach the app; `Ctrl+\` and `Ctrl+2/3/4` stay with the shell.
 - Line editing: toggle comment (`Ctrl+/`), duplicate (`Shift+Alt+Up/Down`), move (`Alt+Up/Down`),
@@ -42,7 +43,7 @@ A minimal Tauri 2 code editor — the code is the hero, the chrome disappears.
 - `web/index.html` — single-page shell and DOM scaffolding
 - `web/app.js` — state, keybindings, palette, panels and view wiring
 - `web/engine.js` — editor engine (vanilla, zero dependencies): shared buffers + one editor view per group
-- `web/groups.js` — pure editor-group model (layout, tab moves, session schema); tested by `tools/splittest.js`
+- `web/groups.js` — pure split-tree model (leaf/branch tree, layout, drop zones, tab moves, session v3); tested by `tools/splittest.js`
 - `web/viewsync.js` — pure helpers that keep several views of one buffer in sync; tested by `tools/synctest.js`
 - `web/split.js` — group DOM, tab bars, resizers, tab drag, focus (`window.Split`)
 - `web/layout.css` — app shell grid, view switching, resizers, scrollbars

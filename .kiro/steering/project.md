@@ -8,7 +8,7 @@ Prinsip desain: minimal, gelap, keyboard-first, kode adalah fokus. Satu warna ak
   - `index.html` shell DOM
   - `app.js` state, keybinding, palette, panel, wiring view
   - `engine.js` engine editor: buffer bersama per path, tokenizer, `makeView` (satu EditorView per grup: caret, seleksi, undo, auto-pair, find), save
-  - `groups.js` model grup murni (UMD, `window.EditorGroups`; uji Node); `viewsync.js` sinkron view cermin (UMD, `window.ViewSync`); `split.js` DOM grup/tab/resizer/drag (`window.Split`)
+  - `groups.js` model pohon split murni (leaf/branch, `m.groups` turunan DFS, layout/minSize, drop zone, sesi v3; UMD, `window.EditorGroups`; uji Node); `split.js` memetakan pohon ke flex `.gbranch` bersarang; `viewsync.js` sinkron view cermin (UMD, `window.ViewSync`); `split.js` DOM grup/tab/resizer/drag (`window.Split`)
   - urutan skrip di `index.html`: xterm, addon-fit, `viewsync.js`, `engine.js`, `groups.js`, `split.js`, `terminal.js`, `app.js`
   - `tokens.css` design token + 3 tema via `[data-theme]` (Lumen Dark/Light/Midnight). Hanya variabel di sini.
   - `layout.css` grid shell, resizer, scrollbar

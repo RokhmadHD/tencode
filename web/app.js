@@ -67,6 +67,7 @@ const KB = {
     newTerm: 'Ctrl ⇧ `',
     splitRight: 'Ctrl \\', moveTab: 'Ctrl ⇧ \\', focusNext: 'F6', focusPrev: 'Shift F6',
     focusG1: 'Ctrl 1', focusG2: 'Ctrl 2', focusG3: 'Ctrl 3', focusG4: 'Ctrl 4',
+    focusDir: 'Ctrl Alt ←↑↓→',
   },
   mac: {
     palette: '⌘ K', paletteSP: '⌘⇧ P', files: '⌘ P', sidebar: '⌘ B',
@@ -79,6 +80,7 @@ const KB = {
     newTerm: '⌃ ⇧ `',
     splitRight: '⌘ \\', moveTab: '⌘⇧ \\', focusNext: 'F6', focusPrev: '⇧ F6',
     focusG1: '⌘ 1', focusG2: '⌘ 2', focusG3: '⌘ 3', focusG4: '⌘ 4',
+    focusDir: '⌘⌥ ←↑↓→',
   },
 };
 
@@ -1000,9 +1002,17 @@ const COMMANDS = [
   { g: 'Editor Groups', icon: 'i-file', t: 'Focus Group 3', d: 'Jump to the third editor group', k: 'focusG3', act: 'focusGroup3' },
   { g: 'Editor Groups', icon: 'i-file', t: 'Focus Group 4', d: 'Jump to the fourth editor group', k: 'focusG4', act: 'focusGroup4' },
   { g: 'Editor Groups', icon: 'i-file', t: 'Move Tab to Next Group', d: 'Send the active tab to the next group', k: 'moveTab', act: 'moveTabNext' },
+  { g: 'Editor Groups', icon: 'i-file', t: 'Focus Group Left', d: 'Focus the group to the left of the active one', k: 'focusDir', act: 'focusLeft' },
+  { g: 'Editor Groups', icon: 'i-file', t: 'Focus Group Right', d: 'Focus the group to the right of the active one', k: 'focusDir', act: 'focusRight' },
+  { g: 'Editor Groups', icon: 'i-file', t: 'Focus Group Up', d: 'Focus the group above the active one', k: 'focusDir', act: 'focusUp' },
+  { g: 'Editor Groups', icon: 'i-file', t: 'Focus Group Down', d: 'Focus the group below the active one', k: 'focusDir', act: 'focusDown' },
+  { g: 'Editor Groups', icon: 'i-file', t: 'Move Tab to Left Group', d: 'Send the active tab to the group on the left (or split one off)', act: 'moveTabLeft' },
+  { g: 'Editor Groups', icon: 'i-file', t: 'Move Tab to Right Group', d: 'Send the active tab to the group on the right (or split one off)', act: 'moveTabRight' },
+  { g: 'Editor Groups', icon: 'i-file', t: 'Move Tab to Up Group', d: 'Send the active tab to the group above (or split one off)', act: 'moveTabUp' },
+  { g: 'Editor Groups', icon: 'i-file', t: 'Move Tab to Down Group', d: 'Send the active tab to the group below (or split one off)', act: 'moveTabDown' },
   { g: 'Editor Groups', icon: 'i-zap', t: 'Toggle Maximize Group', d: 'Show only the active group', act: 'toggleMaximize' },
   { g: 'Editor Groups', icon: 'i-reset', t: 'Equalize Group Sizes', d: 'Give every group the same share', act: 'equalizeGroups' },
-  { g: 'Editor Groups', icon: 'i-reset', t: 'Toggle Layout Orientation', d: 'Switch between side by side and stacked', act: 'toggleOrientation' },
+  { g: 'Editor Groups', icon: 'i-reset', t: 'Toggle Layout Orientation', d: "Rotate the active group's split (side by side <-> stacked)", act: 'toggleOrientation' },
   { g: 'Editor Groups', icon: 'i-plus', t: 'Increase Group Size', d: 'Grow the active group by 64 px', act: 'growGroup' },
   { g: 'Editor Groups', icon: 'i-minus', t: 'Decrease Group Size', d: 'Shrink the active group by 64 px', act: 'shrinkGroup' },
   { g: 'View', icon: 'i-command', t: 'Command Palette', d: 'Run any command', k: 'paletteSP', act: 'noop' },
@@ -1254,6 +1264,10 @@ const ACTIONS = {
     ['toggleMaximize', 'toggleMaximize'], ['equalizeGroups', 'equalize'], ['toggleOrientation', 'toggleOrientation'],
     ['growGroup', 'grow'], ['shrinkGroup', 'shrink'],
   ].map(([act, fn]) => [act, () => { if (state.screen !== 'editor') setScreen('editor'); window.Split?.[fn](); }])),
+  ...Object.fromEntries([['Left', 'left'], ['Right', 'right'], ['Up', 'top'], ['Down', 'bottom']].flatMap(([nm, edge]) => [
+    [`focus${nm}`, () => { if (state.screen !== 'editor') setScreen('editor'); window.Split?.focusDir(edge); }],
+    [`moveTab${nm}`, () => { if (state.screen !== 'editor') setScreen('editor'); window.Split?.moveTabDir(edge); }],
+  ])),
   ...Object.fromEntries([1, 2, 3, 4].map((n) => [`focusGroup${n}`, () => {
     if (state.screen !== 'editor') setScreen('editor');
     window.Split?.focusGroup(n);
@@ -1506,7 +1520,7 @@ function scheduleSessionSave() {
   if (!TAURI || !wsRoot) return;
   clearTimeout(sessionTimer);
   sessionTimer = setTimeout(() => {
-    // v2: groups + ratios + axis; `tabs`/`activeTab` still describe the active group for older builds
+    // v3: split tree; `tabs`/`activeTab`/`groups`/`dir`/`ratios` stay as a flat approximation for older builds
     if (!window.Split) return;
     invoke('save_session', { root: wsRoot, session: window.Split.toSession() }).catch(() => {});
   }, 500);
@@ -1517,10 +1531,10 @@ async function restoreSession(remap = (p) => p) {
   let session;
   try { session = await invoke('load_session', { root: wsRoot }); } catch { return; }
   if (!session || typeof session !== 'object' || !window.Split) return;
-  const desc = window.EditorGroups.fromSession(session);
-  desc.groups = desc.groups.map((g) => ({ ...g, tabs: g.tabs.map(remap) }));
+  const EG = window.EditorGroups;
+  const desc = EG.mapDescTabs(EG.fromSession(session), remap);
   const loaded = new Set();
-  for (const p of new Set(desc.groups.flatMap((g) => g.tabs))) {   // each file is read once, however many groups show it
+  for (const p of new Set(EG.descLeaves(desc).flatMap((g) => g.tabs))) {   // each file is read once, however many groups show it
     try {
       const text = await invoke('read_file', { path: p });
       const name = p.slice(p.lastIndexOf('/') + 1);
@@ -1618,6 +1632,15 @@ window.addEventListener('keydown', (e) => {
   }
   if (mod && e.shiftKey && key === 'f') { e.preventDefault(); showView('search'); return; }
   if (mod && e.key === ',') { e.preventDefault(); setScreen('settings'); return; }
+  // Ctrl/Cmd+Alt+Arrow: focus the neighbouring group. Chosen because Alt+Up/Down and Shift+Alt+Up/Down are line
+  // commands, Ctrl+Shift+Arrow selects words, Alt+Left/Right is history and Ctrl+K is the palette. Desktops that
+  // bind it to workspace switching never deliver it (palette entries "Focus Group Left/Right/Up/Down" always work).
+  // AltGr layouts report ctrl+alt: they keep their characters/caret.
+  if (state.screen === 'editor' && window.Split && mod && e.altKey && !e.shiftKey && !e.getModifierState?.('AltGraph') && /^Arrow(Left|Right|Up|Down)$/.test(e.key)) {
+    e.preventDefault();
+    window.Split.focusDir({ ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'top', ArrowDown: 'bottom' }[e.key]);
+    return;
+  }
   // editor groups (editor screen only). Ctrl+\ is SIGQUIT in a shell, so the terminal gate above never lets it through
   if (state.screen === 'editor' && window.Split && !e.altKey) {
     if (mod && e.code === 'Backslash') { e.preventDefault(); if (e.shiftKey) ACTIONS.moveTabNext(); else ACTIONS.splitRight(); return; }
