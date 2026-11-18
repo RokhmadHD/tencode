@@ -1,0 +1,33 @@
+# TenCode: konteks proyek
+
+Editor kode desktop ringan. Tauri 2 (Rust) + frontend vanilla (tanpa bundler, tanpa Vite, tanpa npm).
+Prinsip desain: minimal, gelap, keyboard-first, kode adalah fokus. Satu warna aksen, CSS only, tanpa blur/shadow berat.
+
+## Struktur
+- `web/` frontend statis (`frontendDist: "../web"`). Hanya isi folder ini yang disematkan ke binary.
+  - `index.html` shell DOM
+  - `app.js` state, keybinding, palette, panel, wiring view
+  - `engine.js` engine editor: buffer, tokenizer (rust/json/toml/markdown/plain), caret, seleksi, undo, auto-pair, save
+  - `tokens.css` design token + 3 tema via `[data-theme]` (Lumen Dark/Light/Midnight). Hanya variabel di sini.
+  - `layout.css` grid shell, resizer, scrollbar
+  - `components.css` titlebar, rail, tree, tab, editor, palette
+  - `fonts/` Inter + JetBrains Mono (lokal, tanpa CDN)
+  - `terminal.js` terminal terintegrasi (`window.TermPanel`, xterm.js); `vendor/xterm/` xterm 5.5.0 + addon-fit 0.10.0 (di-vendor, versi di `vendor/README.md`; update manual, tanpa npm)
+- `src-tauri/` backend Rust: `src/lib.rs` (semua command), `tauri.conf.json`, `capabilities/default.json`
+- `src-tauri/src/term_util.rs` helper murni terminal (UTF-8 carry, shell/cwd, wake predicate); command PTY ada di `lib.rs`. Dependency Rust tambahan: `portable-pty` dan `libc` (unix, sinyal grup).
+- `tools/` skrip dev di luar `web/` (`termtest.js`, `contrast.js`), tidak ikut binary.
+- `TASKS.md` status fase dan catatan teknis. Perbarui setelah menyelesaikan pekerjaan.
+
+## Aturan
+- Jangan menaruh file non-frontend di `web/`, dan jangan arahkan `frontendDist` ke root (menyematkan `target/` 11 GB, RAM build meledak).
+- Fungsi `#[tauri::command]` di `lib.rs` TIDAK boleh `pub` (error E0255 di tauri-macros).
+- Tanpa request jaringan saat runtime. Font dan ikon (SVG inline, gaya Lucide 1.5px) lokal.
+- Warna hanya lewat CSS variable dari `tokens.css`. Motion 120-160ms, hormati `prefers-reduced-motion`.
+- Command Tauri baru: daftarkan di `generate_handler!`, cek `capabilities/default.json`, dan beri fallback no-op di browser (`TAURI` null).
+- Jangan menambah dependency JS/bundler tanpa persetujuan user.
+
+## Cara jalan dan verifikasi
+- Dev: `cargo tauri dev` dari root. Cek Rust cepat: `cargo check` di `src-tauri/`.
+- Cek syntax JS: `node --check web/engine.js web/app.js`.
+- Folder uji: `~/Desktop/projects/test` (scaffold Rust, repo git kecil).
+- Build rilis (`cargo tauri build`) ditunda sampai fitur lebih matang.

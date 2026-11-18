@@ -1,0 +1,17 @@
+{
+  "verdict": "CHANGES_REQUESTED",
+  "findings": [
+    {"id": 1, "severity": "MEDIUM", "title": "should_wake busy-loops when eof/exit_seen true but window full or deadline pending", "fix": "Split must-wake from can-work; use exit_new edge + wait_timeout for the 200 ms deadline; add unit tests for eof with full window"},
+    {"id": 2, "severity": "MEDIUM", "title": "apply() wiring item 2 conflicts with visibility definition (screen/zen missing)", "fix": "Use panelOpen && panelTab==='terminal' && screen==='editor' && !zen in wiring, or getVisible callback"},
+    {"id": 3, "severity": "MEDIUM", "title": "Bare TermPanel / TermPanel?. throws ReferenceError; API behavior when !available or before init unspecified", "fix": "Use window.TermPanel?.; specify all methods no-op when !available/not ready; add browser V2 check"},
+    {"id": 4, "severity": "MEDIUM", "title": "term_kill path contradictory: closed makes emitter exit without flush yet term://exit still described as emitted", "fix": "Emitter exiting due to closed does not emit term://exit; update invariants and frontend decision table"},
+    {"id": 5, "severity": "MEDIUM", "title": "No-orphan guarantee rests on untested sh/kill/pkill shell-out; no automated test for signal_session/kill_all", "fix": "Add integration test for signal_session/kill_all with background job in own pgid; consider libc::kill(-pgid) directly or specify fallback"},
+    {"id": 6, "severity": "NIT", "title": "Claim 'never signal a reaped pid' is false when group is empty", "fix": "Reword as accepted tiny risk or signal only when exit is None / members exist"},
+    {"id": 7, "severity": "NIT", "title": "Reader threads can accumulate after term_kill since slot freed early; '8 sessions bound' false", "fix": "Track lingering readers in can_reserve or document as risk"},
+    {"id": 8, "severity": "NIT", "title": "passThrough and zoomDir are two sources of truth; Alt/AltGr unspecified", "fix": "Share one pure function; state Alt handling"},
+    {"id": 9, "severity": "NIT", "title": "openPanel assigns state.screen directly instead of setScreen", "fix": "Only switch from settings via setScreen; keep welcome"},
+    {"id": 10, "severity": "NIT", "title": "Node tests and contrast script live in /tmp, not repeatable", "fix": "Keep under tools/ in repo or declare disposable"},
+    {"id": 11, "severity": "NIT", "title": "Vendor versions not pinned exactly", "fix": "Pin @xterm/xterm@5.5.0 and addon-fit@0.10.0, record SHA-256"}
+  ],
+  "reviewDoc": "/home/tensanq/Desktop/TenProjects/tencode/.kiro/specs/terminal/design-review.md"
+}
