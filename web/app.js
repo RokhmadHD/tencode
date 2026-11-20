@@ -68,6 +68,7 @@ const KB = {
     splitRight: 'Ctrl \\', moveTab: 'Ctrl ⇧ \\', focusNext: 'F6', focusPrev: 'Shift F6',
     focusG1: 'Ctrl 1', focusG2: 'Ctrl 2', focusG3: 'Ctrl 3', focusG4: 'Ctrl 4',
     focusDir: 'Ctrl Alt ←↑↓→',
+    suggest: 'Ctrl Space',
   },
   mac: {
     palette: '⌘ K', paletteSP: '⌘⇧ P', files: '⌘ P', sidebar: '⌘ B',
@@ -81,6 +82,7 @@ const KB = {
     splitRight: '⌘ \\', moveTab: '⌘⇧ \\', focusNext: 'F6', focusPrev: '⇧ F6',
     focusG1: '⌘ 1', focusG2: '⌘ 2', focusG3: '⌘ 3', focusG4: '⌘ 4',
     focusDir: '⌘⌥ ←↑↓→',
+    suggest: '⌃ Space',
   },
 };
 
@@ -991,6 +993,9 @@ const COMMANDS = [
   { g: 'Edit', icon: 'i-plus', t: 'Insert Line Above', d: 'Open a new indented line above', k: 'lineAbove', act: 'insertAbove' },
   { g: 'Edit', icon: 'i-search', t: 'Find in File', d: 'Search the active file; F3 / Shift+F3 step through matches', k: 'find', act: 'findInFile' },
   { g: 'Edit', icon: 'i-search', t: 'Replace in File', d: 'Find and replace in the active file', k: 'replace', act: 'replaceInFile' },
+  { g: 'Edit', icon: 'i-file', t: 'Editor: Trigger Suggestions', d: 'Open the autocomplete list at the caret', k: 'suggest', act: 'complete' },
+  { g: 'Edit', icon: 'i-file', t: 'Editor: Toggle Autocomplete', d: 'Turn automatic suggestions on or off (Ctrl+Space still works)', act: 'toggleAcAuto' },
+  { g: 'Edit', icon: 'i-file', t: 'Editor: Toggle Snippets in Suggestions', d: 'Show or hide code templates in the suggestion list', act: 'toggleAcSnip' },
   { g: 'Edit', icon: 'i-file', t: 'Select Line', d: 'Select the current line; repeat to extend', k: 'selLine', act: 'selectLine' },
   { g: 'Editor Groups', icon: 'i-file', t: 'Split Editor Right', d: 'Open the active file in a new group on the right', k: 'splitRight', act: 'splitRight' },
   { g: 'Editor Groups', icon: 'i-file', t: 'Split Editor Down', d: 'Open the active file in a new group below', act: 'splitDown' },
@@ -1245,6 +1250,9 @@ const ACTIONS = {
   toggleZen,
   togglePanel,
   showSearch: () => showView('search'),
+  complete: () => { if (state.screen === 'editor') window.Engine?.run('complete'); },
+  toggleAcAuto: () => setAc('auto', !acState.auto),
+  toggleAcSnip: () => setAc('snip', !acState.snip),
   findInFile: () => window.Engine?.find.open(false),
   replaceInFile: () => window.Engine?.find.open(true),
   showGit: () => showView('git'),
@@ -1591,11 +1599,34 @@ function setTheme(t) {
 
 $$('.theme-card').forEach((c) => c.addEventListener('click', () => setTheme(c.dataset.themeSet)));
 
+/* autocomplete switches: persisted ('0' = off; anything else, missing or a storage error = on) */
+const AC_KEYS = { auto: 'tencode-ac-auto', snip: 'tencode-ac-snip' };
+const AC_SW = { auto: '#sw-ac-auto', snip: '#sw-ac-snip' };
+const acState = { auto: true, snip: true };
+function syncAc() {
+  for (const k of Object.keys(AC_KEYS)) {
+    const sw = $(AC_SW[k]);
+    if (!sw) continue;
+    sw.classList.toggle('on', acState[k]);
+    sw.setAttribute('aria-checked', String(acState[k]));
+  }
+  window.Engine?.setCompleteOptions({ auto: acState.auto, snippets: acState.snip });
+}
+function setAc(which, on) {
+  acState[which] = !!on;
+  try { localStorage.setItem(AC_KEYS[which], on ? '1' : '0'); } catch { /* private mode */ }
+  syncAc();
+}
+for (const k of Object.keys(AC_KEYS)) {
+  try { acState[k] = localStorage.getItem(AC_KEYS[k]) !== '0'; } catch { /* private mode */ }
+}
 $$('.sw').forEach((s) => s.addEventListener('click', () => {
   const on = s.classList.toggle('on');
   s.setAttribute('aria-checked', on);
   if (s.id === 'sw-guides') app.classList.toggle('no-guides', !on);
   if (s.id === 'sw-liga') app.classList.toggle('no-liga', !on);
+  if (s.id === 'sw-ac-auto') setAc('auto', on);
+  if (s.id === 'sw-ac-snip') setAc('snip', on);
 }));
 
 $$('#fs-dec, #fs-inc').forEach((b) => b.addEventListener('click', () => setFontSize(state.fs + (b.id === 'fs-inc' ? 0.5 : -0.5))));
@@ -1926,6 +1957,7 @@ try {
   const f = parseFloat(localStorage.getItem('tencode-fs'));
   if (Number.isFinite(f) && f >= 11 && f <= 18) setFontSize(f);
 } catch { /* private mode */ }
+syncAc();
 if (window.Engine) {
   Engine.onSel = ({ line, col }) => {
     $('#sb-pos span').textContent = `Ln ${line}, Col ${col}`;

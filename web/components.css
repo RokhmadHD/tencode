@@ -1027,3 +1027,29 @@ html[data-platform="mac"] .linux-controls { display: none; }
 .drop-ind[data-kind="tab"] { width: 2px; background: var(--accent); }
 .drop-ind[data-kind="zone"] { background: var(--accent-soft); border: 1px solid var(--accent-dim); border-radius: 6px; }
 .app.no-liga .code { font-feature-settings: "calt" 0, "liga" 0; }
+
+/* ---- autocomplete popup (one shared element, see engine.js "autocomplete") ---- */
+#ac-pop {
+  position: fixed; z-index: 80; box-sizing: border-box;
+  min-width: 220px; width: max-content; max-width: 380px; max-height: 188px; /* 8 rows of 22px + 2 x 6px padding */
+  overflow-y: auto; padding: 6px 4px;
+  background: var(--bg-elevated); border: 1px solid var(--border-strong); border-radius: var(--r-ctl);
+  box-shadow: var(--shadow-panel);
+  font-family: var(--font-mono); font-size: 12.5px; color: var(--text);
+  opacity: 0; transition: opacity var(--t-fast) var(--ease);
+}
+#ac-pop[hidden] { display: none; }
+#ac-pop.open { opacity: 1; }
+.ac-row {
+  position: relative; display: flex; align-items: center; gap: 8px; height: 22px; padding: 0 8px 0 10px;
+  border-radius: var(--r-ctl); cursor: pointer; white-space: nowrap;
+}
+.ac-row.sel { background: var(--accent-soft); box-shadow: inset 2px 0 0 var(--accent); }
+.ac-ico { flex: none; width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.5; color: var(--text-muted); }
+.ac-lab { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ac-row.sel .ac-ico { color: var(--text); }
+/* accent mixed toward --text: plain --accent misses 4.5:1 on light themes (tools/contrast.js, section popup) */
+.ac-lab b { font-weight: 600; color: var(--accent); color: color-mix(in srgb, var(--accent) 65%, var(--text)); }
+.ac-det { flex: none; max-width: 40%; overflow: hidden; text-overflow: ellipsis; font-family: var(--font-ui); font-size: 11px; color: var(--text); }
+#ac-live { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+@media (prefers-reduced-motion: reduce) { #ac-pop { transition: none; } }

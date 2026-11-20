@@ -1013,6 +1013,11 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
   // line-comment syntax per language: [open] or [open, close]; absent = toggle is a no-op
   const COMMENTS = { rust: ['//'], toml: ['#'], markdown: ['<!--', '-->'], ...EXTRA_COMMENTS };
   const tokenize = (lang, lines) => (TOKENIZERS[lang] || tokenizePlain)(lines);
+  // keyword lists shared with the tokenizers (the same Sets) for autocomplete; languages without a list get none
+  Complete.setKeywords({
+    rust: RUST_KW, javascript: JS_KW, typescript: TS_KW, go: GO_KW, c: C_KW, cpp: CPP_KW, java: JAVA_KW,
+    python: PY_KW, shell: SH_KW, dockerfile: DOCKER_KW, sql: SQL_KW, yaml: Y_KW,
+  });
 
   // file extension → language, so Save As can re-target highlighting
   const EXT_LANG = { rs: 'rust', json: 'json', toml: 'toml', md: 'markdown', markdown: 'markdown', ...EXTRA_EXT };
@@ -1063,6 +1068,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
       buf.laggy = true;
       buf.notice = { text: 'Large file — indent guides disabled for performance', kind: 'warn' };
     }
+    buf.idx = Complete.createIndex(buf);   // autocomplete word index (freed with the buffer)
     return buf;
   }
 
@@ -1162,6 +1168,192 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     }
     if (buf.laggy) { clearTimeout(syncTimer); syncTimer = setTimeout(flushSync, 120); }
     else if (!syncRaf) syncRaf = requestAnimationFrame(flushSync);
+  }
+
+  /* ======================================================== autocomplete ==
+     Shared popup (one element, one owner view) and the snippet-session holder. The pure logic is in
+     complete.js; the per-view glue (acKey, acPost, acSchedule, acAccept, snippet sync) lives inside
+     makeView, next to findKey. */
+  const AC = {
+    view: null, ops: null, ta: null, saved: null, accept: null,
+    open: false, auto: false, navigated: false,
+    items: [], sel: 0, start: 0, x: 0, y: 0,
+    gen: 0, job: null, pending: false, placeRaf: 0, scrollRaf: 0, hideTimer: 0, lastCount: -1,
+    opts: { auto: true, snippets: true }, recent: [], warned: false,
+  };
+  let SNIP = null;   // the active snippet session (one for the whole app): { view, buf, rev, stops, cur, lines }
+  const AC_ARIA = ['role', 'aria-autocomplete', 'aria-haspopup', 'aria-controls', 'aria-expanded', 'aria-activedescendant'];
+  const AC_ROWS = [];
+  let acPop = null, acLive = null;
+
+  function acEnsure() {
+    if (acPop) return;
+    acPop = document.createElement('div');
+    acPop.id = 'ac-pop';
+    acPop.hidden = true;
+    acPop.setAttribute('role', 'listbox');
+    acPop.setAttribute('aria-label', 'Suggestions');
+    acLive = document.createElement('div');
+    acLive.id = 'ac-live';
+    acLive.setAttribute('role', 'status');
+    // pointerdown + preventDefault keeps the textarea focused
+    acPop.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      const row = e.target.closest('.ac-row');
+      if (row && AC.open && AC.accept) AC.accept(+row.dataset.i);
+    });
+    document.body.append(acPop, acLive);
+    window.addEventListener('resize', () => acClose());
+  }
+
+  function acRow(i) {
+    let r = AC_ROWS[i];
+    if (r) return r;
+    r = document.createElement('div');
+    r.className = 'ac-row';
+    r.id = 'ac-opt-' + i;
+    r.dataset.i = i;
+    r.setAttribute('role', 'option');
+    r.innerHTML = '<svg class="ac-ico" aria-hidden="true"><use href="#i-ac-word"/></svg><span class="ac-lab"></span><span class="ac-det"></span>';
+    return (AC_ROWS[i] = r);
+  }
+
+  // label with the fuzzy-matched characters wrapped in <b>
+  function acFill(el, label, pos) {
+    el.textContent = '';
+    if (!pos.length) { el.textContent = label; return; }
+    let i = 0, p = 0;
+    while (i < label.length) {
+      if (p < pos.length && pos[p] === i) {
+        let j = i;
+        while (p < pos.length && pos[p] === j) { j++; p++; }
+        const b = document.createElement('b');
+        b.textContent = label.slice(i, j);
+        el.appendChild(b);
+        i = j;
+      } else {
+        const j = p < pos.length ? pos[p] : label.length;
+        el.appendChild(document.createTextNode(label.slice(i, j)));
+        i = j;
+      }
+    }
+  }
+
+  function acRender() {
+    const n = AC.items.length;
+    const rows = [];
+    for (let i = 0; i < n; i++) {
+      const it = AC.items[i], r = acRow(i);
+      r.firstChild.firstChild.setAttribute('href', '#i-ac-' + it.kind);
+      acFill(r.children[1], it.label, it.pos || []);
+      r.children[2].textContent = it.detail || '';
+      r.classList.toggle('sel', i === AC.sel);
+      r.setAttribute('aria-selected', i === AC.sel ? 'true' : 'false');
+      rows.push(r);
+    }
+    acPop.replaceChildren(...rows);
+    acPop.scrollTop = 0;
+    if (n !== AC.lastCount) { AC.lastCount = n; acLive.textContent = `${n} suggestion${n === 1 ? '' : 's'}`; }
+  }
+
+  function acSetSel(i) {
+    const n = AC.items.length;
+    if (!n) return;
+    i = ((i % n) + n) % n;
+    AC.navigated = true;
+    const prev = AC_ROWS[AC.sel], next = AC_ROWS[i];
+    if (prev) { prev.classList.remove('sel'); prev.setAttribute('aria-selected', 'false'); }
+    AC.sel = i;
+    next.classList.add('sel');
+    next.setAttribute('aria-selected', 'true');
+    next.scrollIntoView({ block: 'nearest' });
+    AC.ta?.setAttribute('aria-activedescendant', next.id);
+  }
+
+  function acPlace() {
+    if (!AC.open || !AC.ops) return;
+    const ops = AC.ops;
+    const r = ops.caretRect(), sr = ops.surfRect();
+    const g = { l: Math.max(sr.left, 0), t: Math.max(sr.top, 0), r: Math.min(sr.right, innerWidth), b: Math.min(sr.bottom, innerHeight) };
+    if (g.r - g.l <= 0 || g.b - g.t <= 0) { acClose(); return; }
+    acPop.style.maxWidth = Math.max(120, Math.min(380, g.r - g.l - 8)) + 'px';
+    acPop.style.maxHeight = '';
+    acPop.hidden = false;
+    const pw = acPop.offsetWidth;
+    let ph = acPop.offsetHeight;
+    const left = Math.max(g.l + 4, Math.min(r.left - (AC.x - AC.start) * ops.cw(), g.r - pw - 4));
+    const below = g.b - r.bottom - 6, above = r.top - g.t - 6;
+    let top;
+    if (ph <= below) top = r.bottom + 4;
+    else if (ph <= above) top = r.top - ph - 4;
+    else {
+      const useBelow = below >= above;
+      acPop.style.maxHeight = Math.max(44, useBelow ? below : above) + 'px';
+      ph = acPop.offsetHeight;
+      top = useBelow ? r.bottom + 4 : r.top - ph - 4;
+    }
+    acPop.style.left = left + 'px';
+    acPop.style.top = top + 'px';
+    acPop.classList.add('open');
+  }
+  function acPlaceSoon() {
+    if (AC.placeRaf) return;
+    AC.placeRaf = requestAnimationFrame(() => { AC.placeRaf = 0; acPlace(); });
+  }
+
+  function acShow(ops) {
+    acEnsure();
+    if (AC.open && AC.view !== ops.view) acClose();
+    clearTimeout(AC.hideTimer);
+    const ta = ops.ta;
+    if (!AC.open) {
+      AC.open = true;
+      AC.view = ops.view; AC.ops = ops; AC.ta = ta;
+      AC.saved = AC_ARIA.map((a) => ta.getAttribute(a));
+      ta.setAttribute('role', 'combobox');
+      ta.setAttribute('aria-autocomplete', 'list');
+      ta.setAttribute('aria-haspopup', 'listbox');
+      ta.setAttribute('aria-controls', 'ac-pop');
+      ta.setAttribute('aria-expanded', 'true');
+      acPop.hidden = false;
+    }
+    acRender();
+    ta.setAttribute('aria-activedescendant', 'ac-opt-' + AC.sel);
+    acPlaceSoon();
+  }
+
+  function acClose() {
+    AC.gen++;
+    AC.job = null;
+    if (!AC.open) return;
+    AC.open = false;
+    const ta = AC.ta;
+    if (ta && AC.saved) AC_ARIA.forEach((a, i) => (AC.saved[i] === null ? ta.removeAttribute(a) : ta.setAttribute(a, AC.saved[i])));
+    AC.saved = null; AC.view = null; AC.ops = null; AC.ta = null; AC.accept = null; AC.items = []; AC.lastCount = -1;
+    acPop.classList.remove('open');
+    clearTimeout(AC.hideTimer);
+    AC.hideTimer = setTimeout(() => { if (!AC.open) acPop.hidden = true; }, 160);
+  }
+
+  function acTick() {
+    AC.pending = false;
+    const job = AC.job;
+    if (job && job.gen === AC.gen) job.run(job);
+  }
+
+  function snipEnd() { SNIP = null; }
+
+  // class of the character at index c of line y ('' = plain code or unknown; the tokens must cover the whole line)
+  function clsAt(buf, y, c) {
+    const toks = buf.toks[y];
+    if (!toks || buf.toksRev !== buf.rev) return '';
+    let pos = 0, hit = '';
+    for (let i = 0; i < toks.length; i++) {
+      const len = toks[i].text.length;
+      if (c >= pos && c < pos + len) hit = toks[i].cls;
+      pos += len;
+    }
+    return pos === buf.lines[y].length ? hit : '';
   }
 
   /* ============================================================== view ==
@@ -1393,6 +1585,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
   function afterEdit() {
     const buf = active;
     buf.rev++;
+    if (SNIP) snipSync(buf);   // before renderAll: mirrors paint in the same pass
     if (!buf.dirty) {
       buf.dirty = true;
       Engine.onDirty?.(buf.id, true);
@@ -1426,10 +1619,16 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     const buf = active;
     const [x0, y0, x1, y1] = ord();
     const parts = text.split('\n');
-    if (y0 === y1) {
-      buf.lines[y0] = buf.lines[y0].slice(0, x0) + text + buf.lines[y0].slice(x1);
-    } else {
-      buf.lines.splice(y0, y1 - y0 + 1, buf.lines[y0].slice(0, x0) + text + buf.lines[y1].slice(x1));
+    if (parts.length === 1) {
+      if (y0 === y1) buf.lines[y0] = buf.lines[y0].slice(0, x0) + text + buf.lines[y0].slice(x1);
+      else buf.lines.splice(y0, y1 - y0 + 1, buf.lines[y0].slice(0, x0) + text + buf.lines[y1].slice(x1));
+    } else {   // multi-line text becomes real lines (paste, snippets)
+      const tail = buf.lines[y1].slice(x1);
+      const ins = parts.slice();
+      ins[0] = buf.lines[y0].slice(0, x0) + ins[0];
+      ins[ins.length - 1] += tail;
+      if (ins.length < 5000) buf.lines.splice(y0, y1 - y0 + 1, ...ins);
+      else buf.lines = buf.lines.slice(0, y0).concat(ins, buf.lines.slice(y1 + 1));
     }
     const cy = y0 + parts.length - 1;
     const cx = parts.length === 1 ? x0 + text.length : parts[parts.length - 1].length;
@@ -1744,6 +1943,12 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
 
   // palette entry point: same guards as the keydown path
   function runLineCmd(name) {
+    if (name === 'complete') {   // palette "Trigger Suggestions": focus first, the popup opens after the palette closed
+      if (!active || active.readOnly) return;
+      focus();
+      acSchedule('manual');
+      return;
+    }
     if (!active || !LINE_CMDS[name]) return;
     if (active.readOnly && LINE_EDITS.has(name)) return;
     LINE_CMDS[name]();
@@ -1865,6 +2070,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
   }
 
   function undo() {
+    acClose(); snipEnd();
     const buf = active;
     const s = buf.undo.pop();
     if (!s) return;
@@ -1876,6 +2082,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
   }
 
   function redo() {
+    acClose(); snipEnd();
     const buf = active;
     const s = buf.redo.pop();
     if (!s) return;
@@ -1967,6 +2174,9 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
       return;
     }
 
+    // popup / snippet session keys first: Escape closes the popup before the find widget sees it
+    if (acKey(e)) { e.preventDefault(); e.stopPropagation(); return; }
+
     if (findKey(e)) { /* find widget shortcut */ }
     else if (mod && e.shiftKey && (k === 'z' || k === 'Z')) { redo(); e.stopPropagation(); }   // redo wins over zen while editing
     else if (mod && !e.shiftKey && (k === 'z' || k === 'Z')) undo();
@@ -2001,6 +2211,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     else if (mod && (k === 'c' || k === 'x' || k === 'v')) handled = false;  // clipboard events
     else handled = false;
 
+    acPost(e);
     if (handled) e.preventDefault();
   });
 
@@ -2015,6 +2226,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     if (!t) return;
     e.clipboardData.setData('text/plain', t);
     e.preventDefault();
+    acClose(); snipEnd();
     pushUndo();
     insertText('');
   });
@@ -2022,6 +2234,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     const t = e.clipboardData.getData('text/plain');
     if (!t) return;
     e.preventDefault();
+    acClose(); snipEnd();
     pushUndo();
     insertText(t.replace(/\r\n?/g, '\n'));
   });
@@ -2231,6 +2444,200 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     return fAltToggle(e);
   }
 
+  /* autocomplete (view part) ---------------------------------------------- */
+
+  const acOps = {
+    get view() { return view; }, ta,
+    caretRect: () => caretEl.getBoundingClientRect(),
+    surfRect: () => surface.getBoundingClientRect(),
+    cw: () => cw,
+  };
+  const AC_NAV = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End']);
+
+  // everything after the keystroke has been painted: flag + rAF + timeout, never work on the typing path
+  function acSchedule(kind) {
+    const buf = active;
+    if (!buf || buf.readOnly || document.activeElement !== ta) return;
+    const { x, y } = head();
+    AC.job = { gen: ++AC.gen, run: acRun, view, buf, rev: buf.rev, x, y, kind };
+    if (AC.pending) return;
+    AC.pending = true;
+    requestAnimationFrame(() => setTimeout(acTick, 0));
+  }
+
+  function acRun(job) {
+    const buf = active;
+    if (!buf || job.buf !== buf || buf.rev !== job.rev || document.activeElement !== ta) return;
+    const { x, y } = head();
+    const [x0, y0, x1, y1] = ord();
+    if (x0 !== x1 || y0 !== y1 || x !== job.x || y !== job.y) return;
+    if (buf.readOnly || buf.idx.skip) { acClose(); return; }
+    try {
+      const manual = job.kind === 'manual';
+      const open = AC.open && AC.view === view;
+      if (job.kind === 'refilter' && !open) return;
+      const rules = Complete.wordRules(buf.lang);
+      const pf = Complete.prefixAt(buf.lang, buf.lines[y], x);
+      if (job.kind === 'type' && !open) {
+        const c = clsAt(buf, y, x - 1);
+        if (!AC.opts.auto || pf.prefix.length < 2 || !rules.start.test(pf.prefix[0]) || c === 'tk-com' || c === 'tk-str') return;
+      }
+      const items = Complete.query({
+        buf, buffers: [...buffers.values()], y, x, query: pf.prefix, manual, opts: AC.opts, recent: AC.recent,
+      });
+      if (!items.length || (job.kind === 'refilter' && AC.auto && !pf.prefix.length)) { acClose(); return; }
+      if (manual) AC.auto = false; else if (!open) AC.auto = true;
+      AC.items = items; AC.sel = 0; AC.navigated = false;
+      AC.start = pf.start; AC.x = x; AC.y = y;
+      AC.accept = (i) => acAccept(AC.items[i]);
+      acShow(acOps);
+    } catch (err) {
+      acClose();
+      if (!AC.warned) { AC.warned = true; console.warn('autocomplete failed', err); }
+    }
+  }
+
+  function acMove(k) {
+    const n = AC.items.length;
+    if (k === 'ArrowDown') acSetSel(AC.sel + 1);
+    else if (k === 'ArrowUp') acSetSel(AC.sel - 1);
+    else if (k === 'PageDown') acSetSel(Math.min(n - 1, AC.sel + 8));
+    else if (k === 'PageUp') acSetSel(Math.max(0, AC.sel - 8));
+    else if (k === 'Home') acSetSel(0);
+    else acSetSel(n - 1);
+  }
+
+  // replace the typed prefix only (identifier chars right of the caret stay): one undo step
+  function acAccept(item) {
+    const buf = active;
+    if (!item || !buf || buf.readOnly) { acClose(); return; }
+    const { x, y } = head();
+    const start = AC.start;
+    acClose();
+    const isSnip = item.kind === 'snippet';
+    if (isSnip) snipEnd();
+    else if (SNIP && !(SNIP.view === view && Complete.snipValid(SNIP, buf) && Complete.snipInPrimary(SNIP, y, start, x))) snipEnd();
+    AC.recent = [item.label, ...AC.recent.filter((l) => l !== item.label)].slice(0, 50);
+    pushUndo();
+    st.sel = { ax: start, ay: y, hx: x, hy: y };
+    st.goalCol = null;
+    if (!isSnip) { insertText(item.label); return; }
+    const ws = buf.lines[y].match(/^[ \t]*/)[0];
+    const ex = Complete.expand(item.body, { indent: ws.slice(0, start), unit: buf.unit });
+    insertText(ex.text);
+    SNIP = Complete.snipStart(buf, { x: start, y }, ex, { view, rev: buf.rev });
+    if (SNIP) {
+      const s = Complete.snipSel(SNIP);
+      st.sel = { ax: s.x, ay: s.y, hx: s.x + s.len, hy: s.y };
+    } else {
+      const z = ex.stops[ex.stops.length - 1].ranges[0];
+      collapse((z.line === 0 ? start : 0) + z.col, y + z.line);
+    }
+    paintAll();
+  }
+
+  function snipGo(dir) {
+    const r = dir > 0 ? Complete.snipNext(SNIP) : Complete.snipPrev(SNIP);
+    if (!r) return false;
+    active._coal = null;   // typing in the next stop starts a new undo group
+    st.sel = { ax: r.sel.x, ay: r.sel.y, hx: r.sel.x + r.sel.len, hy: r.sel.y };
+    st.goalCol = null;
+    if (r.done) snipEnd();
+    paintAll();
+    return true;
+  }
+
+  function snipCheck() {
+    if (!SNIP || SNIP.view !== view) return;
+    if (!active || !Complete.snipValid(SNIP, active)) { snipEnd(); return; }
+    const { x, y } = head();
+    if (!Complete.snipHull(SNIP, y, x)) snipEnd();
+  }
+
+  // typing step inside a snippet session: keep mirrors in step (called from afterEdit before renderAll)
+  function snipSync(buf) {
+    if (SNIP.view !== view || SNIP.buf !== buf || SNIP.rev + 1 !== buf.rev) { snipEnd(); return; }
+    const r = Complete.snipUpdate(SNIP, buf.lines, head());
+    if (r.end) { snipEnd(); return; }
+    for (const m of r.edits) buf.lines[m.y] = buf.lines[m.y].slice(0, m.x) + m.text + buf.lines[m.y].slice(m.x + m.len);
+    if (r.caretDx) { st.sel.ax += r.caretDx; st.sel.hx += r.caretDx; }
+    SNIP.rev = buf.rev;
+  }
+
+  // keys while a popup or a snippet session exists; true = consumed. Never consumes keys it has no state for.
+  function acKey(e) {
+    const buf = active;
+    if (!buf || buf.readOnly) return false;
+    const k = e.key;
+    const mod = e.ctrlKey || e.metaKey;
+    if (e.code === 'Space' && e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) { acSchedule('manual'); return true; }
+    if (AC.open && AC.view === view) {
+      const plain = !mod && !e.altKey && !e.shiftKey;
+      if (k === 'Escape') { acClose(); return true; }
+      if (k === 'Tab' && plain) { acAccept(AC.items[AC.sel]); return true; }
+      if (k === 'Enter' && plain) {
+        const it = AC.items[AC.sel];
+        const { x, y } = head();
+        if (AC.auto && !AC.navigated && it && buf.lines[y].slice(AC.start, x) === it.label) { acClose(); return false; }
+        acAccept(it);
+        return true;
+      }
+      if (AC_NAV.has(k) && plain) { acMove(k); return true; }
+      if (k === 'Tab' || k === 'Enter' || AC_NAV.has(k)) acClose();   // modified variants run the normal command
+      return false;
+    }
+    if (SNIP && SNIP.view === view) {
+      if (!Complete.snipValid(SNIP, buf)) { snipEnd(); return false; }
+      if (k === 'Escape') { snipEnd(); return true; }
+      if (k === 'Tab' && !mod && !e.altKey) {
+        if (!e.shiftKey) { snipGo(1); return true; }
+        if (snipGo(-1)) return true;
+        snipEnd();   // no previous stop: fall through to outdent
+      }
+    }
+    return false;
+  }
+
+  // after the normal key chain ran: decide what the key means for the popup (scheduling only)
+  function acPost(e) {
+    const buf = active;
+    if (!buf) return;
+    const k = e.key;
+    if (k === 'Shift' || k === 'Control' || k === 'Alt' || k === 'Meta' || k === 'CapsLock' || k === 'AltGraph') return;
+    const open = AC.open && AC.view === view;
+    const mod = e.ctrlKey || e.metaKey || e.altKey;
+    if (!mod && k.length === 1) {
+      if (Complete.wordRules(buf.lang).part.test(k)) { if (open || AC.opts.auto) acSchedule('type'); }
+      else acClose();
+    } else if (k === 'Backspace' && !mod) {
+      if (open) acSchedule('refilter');
+    } else if (open) acClose();
+    if (SNIP) snipCheck();
+  }
+
+  let acScrollRaf = 0;
+  function acScroll() {
+    if (AC.view !== view || acScrollRaf) return;
+    acScrollRaf = requestAnimationFrame(() => {
+      acScrollRaf = 0;
+      if (AC.view !== view) return;
+      const r = caretEl.getBoundingClientRect(), g = surface.getBoundingClientRect();
+      if (r.bottom < g.top || r.top > g.bottom) acClose(); else acPlace();
+    });
+  }
+  on(surface, 'scroll', acScroll, { passive: true });
+  on(codeEl, 'pointerdown', () => { acClose(); snipCheck(); });
+  on(ta, 'blur', () => {
+    setTimeout(() => {
+      if (document.activeElement === ta) return;
+      if (AC.view === view) acClose();
+      if (SNIP && SNIP.view === view) snipEnd();
+    }, 0);
+  });
+  on(ta, 'compositionstart', () => acClose());
+  const acRo = typeof ResizeObserver === 'function' ? new ResizeObserver(() => { if (AC.view === view) acClose(); }) : null;
+  acRo?.observe(surface);
+
   /* ------------------------------------------------------- view services */
 
   function paintStatus() {
@@ -2253,6 +2660,8 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
   // stop showing the current buffer (switch / clear / destroy)
   function unshow() {
     if (!active) return;
+    if (AC.view === view) acClose();
+    if (SNIP && SNIP.view === view) snipEnd();
     st.scrollTop = surface.scrollTop;
     st.scrollLeft = surface.scrollLeft;
     active.shown = Math.max(0, active.shown - 1);
@@ -2299,7 +2708,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     ta.focus({ preventScroll: true });
   }
 
-  function relayout() { measure(); paintAll(false); }
+  function relayout() { if (AC.view === view) acClose(); measure(); paintAll(false); }
 
   on(surface, 'scroll', () => { if (reparenting) return; if (st) { st.scrollTop = surface.scrollTop; st.scrollLeft = surface.scrollLeft; } }, { passive: true });
   function restoreScroll() {
@@ -2383,6 +2792,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
 
   function destroy() {
     if (fwEl && fwEl.parentNode && host.contains(fwEl)) (document.getElementById('app') || document.body).appendChild(fwEl);
+    acRo?.disconnect();
     ac.abort();                                  // every listener of this view
     if (F.view === view) {
       clearTimeout(F.timer); F.timer = 0;
@@ -2627,6 +3037,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     buf.id = buf.path = newId;
     buf.name = newId.slice(newId.lastIndexOf('/') + 1);
     buf.lang = detectLang(newId);
+    Complete.setLang(buf.idx, buf.lang);   // identifier rules are per language
     buf.unit = unitFor(buf.lang);
     buf.toksRev = -1;                 // the language may have changed
     buf.sigs = null; buf.sigsRev = -1;
@@ -2667,7 +3078,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     return out;
   }
   // returns a token; the matching restore (rAF) calls endReparent(token), which only clears for the latest token
-  function beginReparent() { reparenting = true; return ++reparentGen; }
+  function beginReparent() { acClose(); reparenting = true; return ++reparentGen; }
   function endReparent(gen) { if (gen === reparentGen) reparenting = false; }
   function relayoutView(id) { views.get(id)?.relayout(); }
 
@@ -2709,6 +3120,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
       if (fwEl && fwEl.parentNode !== v.host) v.host.appendChild(fwEl);
       return true;
     }
+    acClose(); snipEnd();
     activeView = v;
     if (fwEl && fwEl.parentNode !== v.host) v.host.appendChild(fwEl);
     if (F.open && F.view !== v) {
@@ -2745,6 +3157,12 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     shownIn(viewId) { return views.get(viewId)?.buf?.id ?? null; },
     reveal(line, col) { activeView?.reveal(line, col); },
     run(name) { activeView?.run(name); },
+    // { auto, snippets }: autocomplete switches (app.js owns persistence); any open popup closes
+    setCompleteOptions(o) {
+      if (o && typeof o.auto === 'boolean') AC.opts.auto = o.auto;
+      if (o && typeof o.snippets === 'boolean') AC.opts.snippets = o.snippets;
+      acClose();
+    },
     find: FindAPI,
     rekey, closeUnder, saveMany, detectLang, langLabel,
     setPath(id, path) { return !!path && rekey(id, path); },   // untitled → real path

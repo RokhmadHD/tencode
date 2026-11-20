@@ -47,5 +47,32 @@ for (const t of THEMES) {
   }
   console.log(t.padEnd(9), bg, cells.join(' '));
 }
+// autocomplete popup (#ac-pop): matched chars (accent), detail text (muted) and label (text) on the popup
+// background and on the selected row (--accent-soft composited over --bg-elevated)
+const hex8 = (b, k) => {
+  const m = new RegExp(`--${k}:\\s*#([0-9a-fA-F]{6})([0-9a-fA-F]{2})?\\b`).exec(b);
+  if (!m) throw new Error('missing --' + k);
+  return { rgb: '#' + m[1], a: m[2] ? parseInt(m[2], 16) / 255 : 1 };
+};
+const over = (top, a, bot) => '#' + [1, 3, 5].map((i) => Math.round(parseInt(top.slice(i, i + 2), 16) * a + parseInt(bot.slice(i, i + 2), 16) * (1 - a)).toString(16).padStart(2, '0')).join('');
+console.log('popup');
+for (const t of THEMES) {
+  const b = block(t);
+  const el = hex(b, 'bg-elevated');
+  const soft = hex8(b, 'accent-soft');
+  const selBg = over(soft.rgb, soft.a, el);
+  const acc = hex(b, 'accent'), mut = hex(b, 'text-muted'), txt = hex(b, 'text');
+  // CSS: .ac-lab b { color: color-mix(in srgb, var(--accent) 65%, var(--text)) } (tokens only; --accent alone misses 4.5 on light themes)
+  const hi = over(txt, 0.35, acc);
+  const pairs = { 'hi/pop': [hi, el], 'hi/sel': [hi, selBg], 'text/pop': [txt, el], 'text/sel': [txt, selBg], 'icon-muted/pop (>=3)': [mut, el] };
+  const cells = [];
+  for (const [k, [fg, bg]] of Object.entries(pairs)) {
+    const r = ratio(fg, bg);
+    const bad = r < (k.startsWith('icon') ? 3 : 4.5);
+    if (bad) fail++;
+    cells.push(`${k}=${r.toFixed(1)}${bad ? '!' : ''}`);
+  }
+  console.log(t.padEnd(9), cells.join(' '));
+}
 console.log(fail ? `FAIL: ${fail} pair(s) below 4.5` : 'OK: all pairs >= 4.5 (* = exempt black on dark)');
 process.exit(fail ? 1 : 0);
