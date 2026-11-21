@@ -103,6 +103,7 @@ pub fn run() {
             git_status,
             git_changes,
             git_diff,
+            git_head_bases,
             git_stage,
             git_unstage,
             git_stage_all,
@@ -362,7 +363,7 @@ fn map_status(xy: &str) -> &'static str {
 
 /* ------------------------------------------------------------ git panel */
 
-use git_util::{GitDiff, GitEntry, Opts};
+use git_util::{GitBase, GitDiff, GitEntry, Opts};
 
 const NOT_REPO: &str = "Not a git repository";
 const NO_IDENTITY: &str = "Git identity not set. Run: git config --global user.name \"Your Name\" and git config --global user.email \"you@example.com\"";
@@ -483,6 +484,121 @@ async fn git_diff(
 ) -> Result<GitDiff, String> {
     let root = state_root(&state)?;
     git_blocking(move || git_diff_in(&root, &path, staged, untracked)).await
+}
+
+/// `4096` PATH_MAX + `HEAD:./` + ` missing` + newline, rounded up.
+const BATCH_CAP: usize = git_util::MAX_BASE_PATHS * 4352;
+/// Up to this many blobs are read one `cat-file blob` each; more use a single `cat-file --batch`.
+const PER_BLOB_MAX: usize = 4;
+
+/// HEAD blob text per path (git gutter baseline). `procs` counts spawned git processes.
+fn git_head_bases_run(root: &Path, paths: &[String], procs: &mut usize) -> Result<Vec<GitBase>, String> {
+    if paths.is_empty() {
+        return Ok(vec![]);
+    }
+    if paths.len() > git_util::MAX_BASE_PATHS {
+        return Err("Too many files".to_string());
+    }
+    *procs += 1;
+    match git_inside(root) {
+        Ok(()) => {}
+        Err(e) if e == NOT_REPO => return Ok(paths.iter().map(|_| GitBase::new("norepo")).collect()),
+        Err(e) => return Err(e),
+    }
+    let mut res: Vec<GitBase> = paths.iter().map(|_| GitBase::new("skip")).collect();
+    // (index in `paths`, relative path) of the items that pass confinement.
+    let mut asked: Vec<(usize, String)> = Vec::new();
+    for (i, p) in paths.iter().enumerate() {
+        let Ok(rel) = git_util::resolve_git_path(root, p) else { continue };
+        if rel.contains('\n') || rel.contains('\r') {
+            continue;
+        }
+        if fs::symlink_metadata(root.join(&rel)).is_ok_and(|m| m.file_type().is_symlink()) {
+            continue;
+        }
+        asked.push((i, rel));
+    }
+    if asked.is_empty() {
+        return Ok(res);
+    }
+    let input: String = asked.iter().map(|(_, r)| format!("HEAD:./{r}\n")).collect();
+    *procs += 1;
+    let out = git_util::run_git(
+        root,
+        &["cat-file", "--batch-check"],
+        Opts { stdin: Some(input.as_bytes()), cap: Some(BATCH_CAP), read_only: true },
+    )?;
+    if out.truncated {
+        return Err("git batch output truncated".to_string());
+    }
+    if !out.ok() {
+        return Err(git_util::clip_error(&out.stderr));
+    }
+    let lines = git_util::parse_batch_check(&String::from_utf8_lossy(&out.stdout), asked.len())
+        .ok_or_else(|| "git batch output mismatch".to_string())?;
+    // Blob candidates: (index in `paths`, oid, size).
+    let mut cands: Vec<(usize, String, u64)> = Vec::new();
+    let mut total = 0usize;
+    for ((i, _), line) in asked.iter().zip(lines) {
+        match line {
+            git_util::BatchLine::Blob { oid, size } => {
+                let sz = size as usize;
+                if size > git_util::MAX_BASE_BYTES as u64 || total + sz > git_util::MAX_BATCH_BYTES {
+                    res[*i] = GitBase::new("large");
+                } else {
+                    total += sz;
+                    cands.push((*i, oid, size));
+                }
+            }
+            _ => res[*i] = GitBase::new("missing"),
+        }
+    }
+    let mut finish = |i: usize, bytes: Option<Vec<u8>>| {
+        res[i] = match bytes {
+            None => GitBase::new("missing"),
+            Some(b) if git_util::looks_binary(&b) => GitBase::new("binary"),
+            Some(b) => GitBase { status: "ok".to_string(), text: String::from_utf8_lossy(&b).into_owned() },
+        };
+    };
+    if cands.len() <= PER_BLOB_MAX {
+        for (i, oid, _) in &cands {
+            *procs += 1;
+            let o = git_util::run_git(
+                root,
+                &["cat-file", "blob", oid],
+                Opts { cap: Some(git_util::MAX_BASE_BYTES), read_only: true, ..Opts::new() },
+            )?;
+            finish(*i, if o.ok() && !o.truncated { Some(o.stdout) } else { None });
+        }
+    } else {
+        let input: String = cands.iter().map(|(_, oid, _)| format!("{oid}\n")).collect();
+        let cap = (total + cands.len() * 80).min(git_util::MAX_BATCH_BYTES + cands.len() * 80);
+        *procs += 1;
+        let o = git_util::run_git(
+            root,
+            &["cat-file", "--batch"],
+            Opts { stdin: Some(input.as_bytes()), cap: Some(cap), read_only: true },
+        )?;
+        if o.truncated || !o.ok() {
+            return Err(if o.truncated { "git batch output truncated".to_string() } else { git_util::clip_error(&o.stderr) });
+        }
+        let sizes: Vec<u64> = cands.iter().map(|c| c.2).collect();
+        let blobs = git_util::parse_batch_blobs(&o.stdout, &sizes).ok_or_else(|| "git batch output mismatch".to_string())?;
+        for ((i, _, _), b) in cands.iter().zip(blobs) {
+            finish(*i, Some(b));
+        }
+    }
+    Ok(res)
+}
+
+fn git_head_bases_in(root: &Path, paths: &[String]) -> Result<Vec<GitBase>, String> {
+    git_head_bases_run(root, paths, &mut 0)
+}
+
+#[tauri::command]
+async fn git_head_bases(state: State<'_, WorkspaceRoot>, paths: Vec<String>) -> Result<Vec<GitBase>, String> {
+    let root = state_root(&state)?;
+    git_blocking(move || git_head_bases_in(&root, &paths)).await
 }
 
 fn git_stage_in(root: &Path, paths: &[String]) -> Result<(), String> {
@@ -2174,6 +2290,87 @@ mod git_tests {
         assert_eq!(st(&sub), vec![t("in.txt", "", "?")]);
         git_stage_in(&sub, &[p(&sub.join("in.txt"))]).unwrap();
         assert_eq!(st(&sub), vec![t("in.txt", "A", "")]);
+
+        // ---- git_head_bases_in (gutter baselines)
+        let hb = |root: &Path, files: &[PathBuf]| -> Vec<GitBase> {
+            let ps: Vec<String> = files.iter().map(|f| p(f)).collect();
+            git_head_bases_in(root, &ps).unwrap()
+        };
+        let one = |root: &Path, f: PathBuf| -> GitBase { hb(root, &[f]).remove(0) };
+        let ok = |s: &str| GitBase { status: "ok".to_string(), text: s.to_string() };
+        // not a repo
+        assert_eq!(one(&home, home.join("x")).status, "norepo");
+        // repo without commits: everything is missing (guards the git version behaviour)
+        let nc = base.join("nocommit");
+        fs::create_dir_all(&nc).unwrap();
+        sh_git(&nc, &["init", "-q"]);
+        fs::write(nc.join("n.txt"), "n\n").unwrap();
+        assert_eq!(one(&nc, nc.join("n.txt")), GitBase::new("missing"));
+        // tracked files: modified, clean, odd names, binary, large, symlink
+        fs::write(r.join("bin.dat"), [0u8, 1, 2, 0, 3]).unwrap();
+        fs::write(r.join("huge.txt"), vec![b'x'; git_util::MAX_BASE_BYTES + 100 * 1024]).unwrap();
+        sh_git(r, &["add", "--", "a.txt", "-dash.txt", "bin.dat", "huge.txt", "sp ace \u{e9}.txt"]);
+        sh_git(r, &["commit", "-q", "-m", "bases"]);
+        fs::write(r.join("a.txt"), "one\nEDITED\nthree\n").unwrap();
+        assert_eq!(one(r, r.join("a.txt")), ok("one\ntwo\n"));
+        assert_eq!(one(r, r.join("-dash.txt")), ok("d\n"));
+        assert_eq!(one(r, r.join("sp ace \u{e9}.txt")), ok("u\n"));
+        assert_eq!(one(r, r.join("bin.dat")).status, "binary");
+        assert_eq!(one(r, r.join("huge.txt")).status, "large");
+        assert_eq!(one(r, r.join("big.txt")).status, "missing"); // untracked
+        assert_eq!(one(r, r.join("nope.txt")).status, "missing"); // not on disk either
+        assert_eq!(one(r, r.join("sub")).status, "missing"); // tree in HEAD or absent
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("a.txt", r.join("link.txt")).unwrap();
+            assert_eq!(one(r, r.join("link.txt")).status, "skip");
+        }
+        // outside the root, relative, root itself
+        assert_eq!(one(r, home.join("x")).status, "skip");
+        assert_eq!(git_head_bases_in(r, &["relative".to_string()]).unwrap()[0].status, "skip");
+        assert_eq!(git_head_bases_in(r, &[p(r)]).unwrap()[0].status, "skip");
+        assert!(git_head_bases_in(r, &[]).unwrap().is_empty());
+        // mixed call keeps order
+        let m = hb(r, &[home.join("x"), r.join("a.txt"), r.join("bin.dat")]);
+        assert_eq!(m.iter().map(|b| b.status.as_str()).collect::<Vec<_>>(), vec!["skip", "ok", "binary"]);
+        // workspace = repo subfolder: HEAD path is resolved relative to the root
+        fs::write(sub.join("t.txt"), "sub head\n").unwrap();
+        sh_git(r, &["add", "sub/t.txt"]);
+        sh_git(r, &["commit", "-q", "-m", "sub"]);
+        fs::write(sub.join("t.txt"), "sub edited\n").unwrap();
+        assert_eq!(one(&sub, sub.join("t.txt")), ok("sub head\n"));
+        fs::write(sub.join("un.txt"), "untracked\n").unwrap();
+        assert_eq!(one(&sub, sub.join("un.txt")).status, "missing");
+        assert_eq!(one(&sub, r.join("a.txt")).status, "skip");
+        // per-blob path (3 files) and --batch path (6 files) agree; process counts stay <= 6
+        let names: Vec<PathBuf> = (0..6).map(|i| r.join(format!("f{i}.txt"))).collect();
+        for (i, f) in names.iter().enumerate() {
+            fs::write(f, format!("file {i}\nsecond\n")).unwrap();
+        }
+        sh_git(r, &["add", "f0.txt", "f1.txt", "f2.txt", "f3.txt", "f4.txt", "f5.txt"]);
+        sh_git(r, &["commit", "-q", "-m", "many"]);
+        let strs = |fs_: &[PathBuf]| fs_.iter().map(|f| p(f)).collect::<Vec<_>>();
+        let (mut p3, mut p6) = (0usize, 0usize);
+        let small = git_head_bases_run(r, &strs(&names[..3]), &mut p3).unwrap();
+        let all6 = git_head_bases_run(r, &strs(&names), &mut p6).unwrap();
+        assert_eq!(small[..], all6[..3]);
+        assert_eq!(all6[5], ok("file 5\nsecond\n"));
+        assert!(p3 <= 6 && p6 <= 6 && p6 == 3, "procs {p3} {p6}");
+        // 64 long names: batch-check output is not cut short and nothing degrades to `missing`
+        let long: Vec<PathBuf> = (0..git_util::MAX_BASE_PATHS)
+            .map(|i| r.join(format!("n{i:02}_{}.txt", "x".repeat(200))))
+            .collect();
+        for f in &long {
+            fs::write(f, "long\n").unwrap();
+        }
+        sh_git(r, &["add", "--", "."]);
+        sh_git(r, &["commit", "-q", "-m", "long"]);
+        let mut pl = 0usize;
+        let res = git_head_bases_run(r, &strs(&long), &mut pl).unwrap();
+        assert!(res.iter().all(|b| *b == ok("long\n")) && pl <= 6, "procs {pl}");
+        let mut over = strs(&long);
+        over.push(p(&r.join("a.txt")));
+        assert_eq!(git_head_bases_in(r, &over).unwrap_err(), "Too many files");
 
         let _ = fs::remove_dir_all(&base);
     }

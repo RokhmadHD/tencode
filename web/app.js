@@ -1069,6 +1069,7 @@ const COMMANDS = [
   { g: 'Git', icon: 'i-git-branch', t: 'Git: Checkout to...', d: 'Switch to another local branch', act: 'gitCheckout' },
   { g: 'Git', icon: 'i-plus', t: 'Git: Create Branch...', d: 'Create a branch from HEAD and switch to it', act: 'gitCreateBranch' },
   { g: 'Git', icon: 'i-reset', t: 'Git: Refresh', d: 'Reload the change list', act: 'gitRefresh' },
+  { g: 'Git', icon: 'i-git-branch', t: 'Git: Toggle Gutter Indicators', d: 'Show or hide change markers in the editor gutter', act: 'toggleGutter' },
   { g: 'Git', icon: 'i-git-branch', t: 'Git: Show Source Control', d: 'Open the Source Control view', act: 'showGit' },
   { g: 'Git', icon: 'i-git-branch', t: 'Pull', d: 'Fetch and merge from origin', act: 'noop' },
   { g: 'Git', icon: 'i-git-branch', t: 'Push', d: 'Publish commits to origin', act: 'noop' },
@@ -1306,6 +1307,7 @@ const ACTIONS = {
   }, 'No changes in'),
   gitCloseDiff: () => closeDiff(),
   gitRefresh: () => refreshGit(),
+  toggleGutter: () => setGutter(!gutterOn),
   gitCheckout: () => openBranchPicker(),
   gitCreateBranch: () => openBranchPicker(true),
   openSettings: () => setScreen('settings'),
@@ -1597,14 +1599,17 @@ const stagedOf = () => gitEntries.filter((e) => e.index && !e.conflict);
 const changesOf = () => gitEntries.filter((e) => e.conflict || e.worktree);
 
 // source control pane + tree dots; runs when the view opens, on boot and after every git op
-async function refreshGit() {
+// opts.keep: refresh the status only (gutter baselines stay valid); every other caller may have changed HEAD
+async function refreshGit(opts = {}) {
+  syncGutterAsk();
+  if (!opts.keep) window.Engine?.gutter?.invalidate();   // sync, before any await: a refresh that loses to a newer one still marks baselines stale
   if (!gitReady()) { refreshBranch(); return; }
   refreshBranch();
   const gen = ++gitGen;
   const root = wsRoot;
   let entries;
   try { entries = await gitCall('git_changes'); }
-  catch { return; }                              // backend error: keep what is shown
+  catch { return; }                              // backend error: keep what is shown (and the gutter as it is)
   if (gen !== gitGen || root !== wsRoot) return; // a newer refresh or another folder won
   gitEntries = entries;
   if (TAURI) {
@@ -1614,6 +1619,81 @@ async function refreshGit() {
   renderGitPanel();
   if (TAURI) refreshTreeDots();
   syncDiff();
+  refreshBases().catch(() => {});                // not awaited: the panel and gitOp never wait for the gutter
+}
+
+/* ---- gutter baselines (the engine owns the hunks; this file owns every git call) ---- */
+let gutterOn = true;                             // 'tencode-git-gutter': '0' = off
+function syncGutterAsk() { window.Engine?.gutter?.setCanAsk(gitReady() && gutterOn); }
+
+// HEAD text for the shown buffers (or `only` ids). Per-buffer request numbers in the engine drop stale answers.
+async function refreshBases({ ids: only } = {}) {
+  const G = window.Engine?.gutter;
+  if (!gutterOn || !G) return;
+  const ids = only ?? G.wanted();
+  if (!ids.length) return;
+  const reqs = G.begin(ids), root = wsRoot;
+  // a staged rename exists in HEAD under its old name
+  const paths = ids.map((id) => { const e = gitEntryFor(id); return e?.orig ? gitAbs(e.orig) : id; });
+  const res = [];
+  try {
+    for (let i = 0; i < paths.length; i += 64) res.push(...await gitCall('git_head_bases', { paths: paths.slice(i, i + 64) }));
+  } catch { G.clearAsked(ids); return; }          // all or nothing: keep the last state
+  if (root !== wsRoot) return;
+  if (res.length !== ids.length) { G.clearAsked(ids); return; }
+  ids.forEach((id, i) => {
+    const r = res[i], e = gitEntryFor(id);
+    const isNew = !!e && (e.worktree === '?' || e.index === 'A');
+    const state = r?.status === 'ok' ? 'ok' : r?.status === 'missing' && isNew ? 'added' : 'none';
+    G.setBase(id, { state, text: r?.text ?? '' }, reqs[i]);
+  });
+}
+
+function setGutter(on) {
+  gutterOn = !!on;
+  try { localStorage.setItem('tencode-git-gutter', gutterOn ? '1' : '0'); } catch { /* private mode */ }
+  syncGutterAsk();
+  window.Engine?.gutter?.setEnabled(gutterOn);
+  if (gutterOn) refreshBases().catch(() => {});
+  showNotice(`Git gutter indicators ${gutterOn ? 'on' : 'off'}`);
+}
+
+// a shown buffer has no (fresh) baseline: status first for new files, otherwise just the baselines
+async function gutterNeed(ids, withEntries) {
+  try { await (withEntries ? refreshGit({ keep: true }) : refreshBases()); }
+  finally { window.Engine?.gutter?.clearAsked(ids); }
+}
+
+// save: HEAD did not change, so refetch only the saved buffers (no status) when they have a baseline
+const savedIds = new Set();
+let savedTimer = 0;
+function gutterSaved(id) {
+  if (!TAURI || !fileReady() || !gutterOn) return;
+  savedIds.add(id);
+  clearTimeout(savedTimer);
+  savedTimer = setTimeout(() => {
+    const G = window.Engine?.gutter, ids = [...savedIds];
+    savedIds.clear();
+    if (!G || !gitReady() || fileOpBusy) return;
+    const shown = new Set(G.wanted());
+    const have = [], need = [];
+    for (const sid of ids) {
+      if (!shown.has(sid)) continue;
+      const st = G.debug(sid)?.state;
+      (st === 'ok' || st === 'added' ? have : need).push(sid);
+    }
+    if (need.length) refreshGit({ keep: true });
+    if (have.length) refreshBases({ ids: have }).catch(() => {});
+  }, 400);
+}
+
+// click on a marker: open that file's diff (id comes from the clicked view, not from the active tab)
+function gutterClick(id) {
+  if (!gitReady()) return;
+  const e = gitEntryFor(id);
+  if (!e) { showNotice(`No changes in ${id.slice(id.lastIndexOf('/') + 1)}`); return; }
+  showView('git');
+  openDiff(e, !(e.worktree || e.conflict));
 }
 
 function gitRowEl(e, staged) {
@@ -2129,6 +2209,7 @@ index 3f2a1c4..9be07d2 100644
      {
          Ok(out) if out.status.success() => out,
 `;
+const mockBases = new Map();   // buffer id -> baseline text handed out by the mock git_head_bases
 let mockEntries = [
   { path: 'README.md', index: 'A', worktree: '', conflict: false, orig: '' },
   { path: 'src/lib.rs', index: 'M', worktree: 'M', conflict: false, orig: '' },
@@ -2147,6 +2228,19 @@ function mockGitCall(cmd, a) {
   switch (cmd) {
     case 'git_changes': return Promise.resolve(mockEntries.map((e) => ({ ...e })));
     case 'git_diff': return Promise.resolve({ text: MOCK_DIFF, binary: false, truncated: false, empty: false });
+    case 'git_head_bases':   // preview only: a baseline derived once from the buffer (row 5 changed, row 9 new, two rows near 15 removed)
+      return Promise.resolve((a.paths || []).map((p) => {
+        if (!mockBases.has(p)) {
+          const lines = window.Engine?.stats.docText(p) ?? [];
+          if (!lines.length) return { status: 'missing', text: '' };
+          const b = lines.slice();
+          b.splice(15, 0, '    // removed in the working tree', '    let gone = true;');
+          b.splice(8, 1);
+          b[4] += ' // old';
+          mockBases.set(p, b.join('\n'));
+        }
+        return { status: 'ok', text: mockBases.get(p) };
+      }));
     case 'git_stage': a.paths.forEach((p) => stage(find(p))); break;
     case 'git_unstage': a.paths.forEach((p) => unstage(find(p))); prune(); break;
     case 'git_stage_all': mockEntries.forEach(stage); break;
@@ -2621,7 +2715,15 @@ try {
   if (Number.isFinite(f) && f >= 11 && f <= 18) setFontSize(f);
 } catch { /* private mode */ }
 syncAc();
+try { gutterOn = localStorage.getItem('tencode-git-gutter') !== '0'; } catch { /* private mode */ }
 if (window.Engine) {
+  if (Engine.gutter) {
+    Engine.gutter.setEnabled(gutterOn);
+    syncGutterAsk();
+    Engine.onGutterNeed = gutterNeed;
+    Engine.onGutterClick = gutterClick;
+    Engine.onSaved = gutterSaved;
+  }
   Engine.onSel = ({ line, col }) => {
     $('#sb-pos span').textContent = `Ln ${line}, Col ${col}`;
   };

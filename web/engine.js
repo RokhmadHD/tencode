@@ -53,7 +53,7 @@
   // scheduler flags of a view flush (OR-ed)
   const FL = {
     REBIND: 1, DECOR: 2, CARET: 4, SEL: 8, FIND: 16, REVEAL: 32, CENTER: 64, METRICS: 128,
-    RESTORE: 256, RELAYOUT: 512, SCROLLTO: 1024,
+    RESTORE: 256, RELAYOUT: 512, SCROLLTO: 1024, GUT: 2048,   // GUT only wakes the flush (not part of DECOR_ALL)
   };
   const DECOR_ALL = FL.DECOR | FL.CARET | FL.SEL | FL.FIND;
   // test hook (Engine.stats): counters + forced failure of the next bind() calls
@@ -244,6 +244,215 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
       buf.notice = { text: 'Autocomplete off — file exceeds ' + INDEX_HARD.toLocaleString('en-US') + ' lines', kind: 'warn' };
     }
   }
+  /* ============================================================ git gutter ==
+     Change markers vs the HEAD baseline. The baseline text comes from app.js (Engine.gutter.setBase); the hunk
+     model lives per buffer (buf.gut) and follows edits through Doc.since (gutSync, called from the flush, never
+     from the keydown path). A debounced full diff (150 ms) replaces the provisional mapping. Rows get their marker
+     as data-g / data-gd on the pooled .line node, written by one pass at the end of the flush (paintGut). */
+  const LineDiff = window.LineDiff;
+  const GUT_DEBOUNCE = 150;
+  const GUT_MAX_LINES = INDEX_HARD;        // above this the gutter is off (no baseline fetch, no markers)
+  const GUT = { on: true, canAsk: false, epoch: 0, reqCounter: 0, queue: [], queued: false };
+  const NO_HUNKS = Object.freeze([]);
+  const ABS_PATH = /^(\/|[A-Za-z]:[\\/])/;
+
+  function newGut() {
+    return {
+      state: 'unknown',   // unknown | ok (HEAD blob) | added (file not in HEAD) | none (no gutter)
+      base: null, baseText: null, hunks: [], seq: 0, ver: 0,
+      timer: 0, due: 0, fire: 0, need: false, epoch: -1, asked: false, tried: false, big: false,
+      reqSeq: 0, approx: false, lastMs: 0, dead: false,
+    };
+  }
+  // one predicate for "may this buffer ask git for a baseline" (model only: no layout, no git)
+  function gutEligible(buf) {
+    const located = buf.path ? ABS_PATH.test(buf.path) : !TAURI && !!SAMPLES[buf.id];   // browser preview: the mock sample tabs
+    return GUT.canAsk && located && !buf.readOnly && buf.lines.length <= GUT_MAX_LINES;
+  }
+  function gutNotify(buf, except) {
+    for (const v of views.values()) if (v !== except && v.buf === buf) v.gutChanged();
+  }
+  function gutKill(g) {
+    g.dead = true;
+    g.hunks = [];
+    g.ver++;
+    if (!gutKill.warned) { gutKill.warned = true; console.warn('git gutter disabled for a buffer after an error'); }
+  }
+  function gutArm(buf, ms) {
+    const g = buf.gut, now = performance.now();
+    g.due = now + ms;
+    if (g.timer && g.fire <= g.due) return;   // the pending timer fires early enough; it re-arms itself if still early
+    clearTimeout(g.timer);
+    g.fire = g.due;
+    g.timer = setTimeout(() => gutTick(buf), ms);
+  }
+  function gutTick(buf) {
+    const g = buf.gut;
+    g.timer = 0;
+    if (buffers.get(buf.id) !== buf) return;
+    const now = performance.now();
+    if (now < g.due) { g.fire = g.due; g.timer = setTimeout(() => gutTick(buf), g.due - now); return; }
+    gutRun(buf);
+  }
+  function gutDispose(buf) {
+    clearTimeout(buf.gut.timer);
+    buf.gut.timer = 0;
+  }
+  // a baseline request goes out at most once per generation (asked) and per activation (tried)
+  function needSoon(buf, why) {
+    const g = buf.gut;
+    if (!gutEligible(buf) || g.asked || g.tried) return;
+    g.asked = g.tried = true;
+    GUT.queue.push({ id: buf.id, entries: why === 'unknown' });
+    if (!GUT.queued) {
+      GUT.queued = true;
+      queueMicrotask(() => {
+        GUT.queued = false;
+        const q = GUT.queue.splice(0);
+        if (!q.length) return;
+        const ids = [...new Set(q.map((x) => x.id))];
+        const entries = q.some((x) => x.entries);
+        if (!Engine.onGutterNeed) { Engine.gutter.clearAsked(ids); return; }
+        try {
+          Promise.resolve(Engine.onGutterNeed(ids, entries)).catch(() => Engine.gutter.clearAsked(ids));
+        } catch { Engine.gutter.clearAsked(ids); }
+      });
+    }
+  }
+  // maps pending Doc records onto the hunks (provisional) or hands over to a full diff; idempotent
+  function gutSync(buf, from) {
+    const g = buf.gut, doc = buf.doc;
+    if (!GUT.on || g.dead) { g.seq = doc.seq; return; }
+    try {
+      if (buf.lines.length > GUT_MAX_LINES) {   // no provisional markers above the limit, not even for a moment
+        g.big = true;
+        if (g.hunks.length) { g.hunks = []; g.ver++; if (buf.shown > 1) gutNotify(buf, from); }
+        g.seq = doc.seq;
+        return;
+      }
+      if (g.big) {                                // back under the limit: one fresh attempt
+        g.big = false; g.tried = false;
+        g.hunks = []; g.ver++; g.need = true;
+        if (g.state === 'ok' || g.state === 'added') { g.seq = doc.seq; gutArm(buf, 0); return; }
+      }
+      if (g.state === 'unknown') {
+        if (buf.shown && !g.asked && !g.tried && gutEligible(buf)) needSoon(buf, 'unknown');
+        g.seq = doc.seq;
+        return;
+      }
+      if (g.state === 'none') { g.seq = doc.seq; return; }
+      if (g.seq === doc.seq) return;
+      const recs = Doc.since(buf, g.seq);
+      if (recs === null) { g.hunks = []; g.ver++; gutArm(buf, 0); }
+      else { g.hunks = LineDiff.mapRecords(g.hunks, recs); g.ver++; gutArm(buf, GUT_DEBOUNCE); }
+      g.seq = doc.seq;
+      if (buf.shown > 1) gutNotify(buf, from);
+    } catch (err) { console.warn('gutSync', err); gutKill(g); g.seq = doc.seq; }
+  }
+  // the debounced exact diff against the baseline (always the CURRENT baseline, whatever order reload/setBase came in)
+  function gutRun(buf) {
+    const g = buf.gut;
+    if (!GUT.on || g.dead || (g.state !== 'ok' && g.state !== 'added')) return;
+    if (!buf.shown) { g.need = true; return; }
+    g.need = false;
+    if (buf.lines.length > GUT_MAX_LINES) { gutSync(buf); return; }
+    if (g.big) { g.big = false; g.tried = false; }
+    let hunks = NO_HUNKS, approx = false;
+    const t0 = performance.now();
+    try {
+      if (!(g.state === 'added' && buf.lines.length === 1 && buf.lines[0] === '')) {   // a new empty file has no marker
+        const r = LineDiff.diff(g.base, buf.lines);
+        hunks = r.hunks; approx = r.approx;
+      }
+    } catch (err) { console.warn('gutRun', err); gutKill(g); gutNotify(buf, null); return; }
+    g.lastMs = performance.now() - t0;
+    g.approx = approx;
+    const changed = !LineDiff.same(g.hunks, hunks);
+    g.hunks = hunks === NO_HUNKS ? [] : hunks;
+    g.seq = buf.doc.seq;
+    if (changed) { g.ver++; gutNotify(buf, null); }
+  }
+  function gutReset(buf) {   // rekey: the baseline belonged to the old path
+    const g = buf.gut;
+    gutDispose(buf);
+    Object.assign(g, { state: 'unknown', base: null, baseText: null, hunks: [], epoch: -1, need: false, asked: false, tried: false, big: false, dead: false, approx: false });
+    g.ver++;
+    g.seq = buf.doc.seq;
+    if (buf.shown) { gutNotify(buf, null); needSoon(buf, 'unknown'); }
+  }
+  function gutOnShow(buf) {   // a view started showing this buffer
+    const g = buf.gut;
+    if (g.need) gutArm(buf, 0);
+    if (!gutEligible(buf)) return;
+    g.tried = false;
+    if (g.state === 'unknown') needSoon(buf, 'unknown');
+    else if (g.epoch !== GUT.epoch) needSoon(buf, 'stale');
+  }
+
+  const gutter = {
+    // baseline for one buffer; req = { seq, epoch } from begin() (omitted by tests)
+    setBase(id, payload, req) {
+      const buf = buffers.get(id);
+      if (!buf || !payload) return false;
+      const g = buf.gut;
+      let state = payload.state, text = typeof payload.text === 'string' ? payload.text : '';
+      if (state !== 'ok' && state !== 'added' && state !== 'none') return false;
+      if (req && req.seq !== g.reqSeq) return false;   // an older answer for the same buffer
+      g.asked = false; g.tried = false;
+      g.epoch = req ? req.epoch : GUT.epoch;
+      let base = null;
+      if (state === 'ok') {
+        base = text.split('\n');
+        if (base.length > GUT_MAX_LINES) { state = 'none'; base = null; }   // too big: never cut into a partial diff
+      } else if (state === 'added') base = [];
+      if (state !== 'ok') text = '';
+      if (state === g.state && text === g.baseText) {
+        if (g.need) gutArm(buf, 0);
+        return false;
+      }
+      g.state = state; g.base = base; g.baseText = text; g.dead = false;
+      if (state === 'none') {
+        if (g.hunks.length) { g.hunks = []; g.ver++; gutNotify(buf, null); }
+        g.seq = buf.doc.seq;
+      } else gutArm(buf, 0);
+      return true;
+    },
+    setEnabled(on) {
+      GUT.on = !!on;
+      for (const buf of buffers.values()) {
+        const g = buf.gut;
+        gutDispose(buf);
+        if (g.hunks.length) { g.hunks = []; g.ver++; }
+        g.seq = buf.doc.seq;
+        if (GUT.on && (g.state === 'ok' || g.state === 'added')) { g.need = true; gutArm(buf, 0); }
+        gutNotify(buf, null);
+      }
+    },
+    invalidate() { GUT.epoch++; },
+    begin(ids) {
+      return ids.map((id) => {
+        const buf = buffers.get(id);
+        if (buf) buf.gut.reqSeq = ++GUT.reqCounter;
+        return { seq: buf ? buf.gut.reqSeq : -1, epoch: GUT.epoch };
+      });
+    },
+    setCanAsk(v) { GUT.canAsk = !!v; },
+    clearAsked(ids) { for (const id of ids) { const b = buffers.get(id); if (b) b.gut.asked = false; } },   // tried stays: no retry from the flush
+    wanted() { return [...buffers.values()].filter((b) => b.shown > 0 && gutEligible(b)).map((b) => b.id); },
+    debug(id) {
+      const b = buffers.get(id ?? activeView?.buf?.id);
+      if (!b) return null;
+      const g = b.gut;
+      return {
+        state: g.state, hunks: g.hunks.map((h) => ({ s: h.s, n: h.n, d: h.d })), ver: g.ver, seq: g.seq, docSeq: b.doc.seq,
+        pending: !!g.timer, need: g.need, epoch: g.epoch, lastMs: g.lastMs, approx: g.approx, dead: g.dead,
+        asked: g.asked, tried: g.tried, big: g.big, baseLines: g.base ? g.base.length : -1,
+      };
+    },
+    get epoch() { return GUT.epoch; },
+    get enabled() { return GUT.on; },
+  };
+
   function makeBuffer(id, spec) {
     const buf = {
       id,
@@ -264,6 +473,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     };
     applySizeGuards(buf);
     Doc.init(buf);                         // change log + max line length; also guarantees at least one line
+    buf.gut = newGut();                    // git gutter model (see /* git gutter */)
     buf.lex = Lexer.create(Lang.def(buf.lang), buf.lines.length);   // incremental per-line tokenizer state
     buf.idx = Complete.createIndex(buf);   // autocomplete word index (freed with the buffer)
     return buf;
@@ -606,12 +816,20 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     const lc = document.createElement('span');
     lc.className = 'lc ind0';
     el.append(ln, lc);
-    el._ln = t; el._lc = lc; el._y = -1; el._tk = null; el._lvl = 0;
+    el._ln = t; el._lc = lc; el._y = -1; el._tk = null; el._lvl = 0; el._g = 0;   // _g = gutter marker bits on this node
     return el;
   }
   const takeNode = () => pool.pop() || mkNode();
+  // marker bits (LineDiff.MARK) -> data-g (a/m) and data-gd (u/b) on the row
+  function writeMark(el, code) {
+    const ds = el.dataset, a = code & 3, d = code & 12;
+    if (a === 1) ds.g = 'a'; else if (a === 2) ds.g = 'm'; else delete ds.g;
+    if (d & 4) ds.gd = 'u'; else if (d & 8) ds.gd = 'b'; else delete ds.gd;
+    el._g = code;
+  }
   function giveNode(el) {
     el.remove();
+    if (el._g) writeMark(el, 0);
     if (el === curEl) { el.classList.remove('cur'); curEl = null; }
     el._y = -1; el._tk = null;
     if (pool.length < 600) pool.push(el);
@@ -704,6 +922,25 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     clearFind(); clearBrk(); clearSel();
   }
 
+  // git gutter pass: marker bits for the window rows from the buffer's hunk model, written to nodes whose bits differ
+  let gOut = new Uint8Array(256);
+  function paintGut(buf) {
+    const len = nodes.length;
+    if (!len) return;
+    const g = buf.gut;
+    try {
+      if (gOut.length < len) gOut = new Uint8Array(len * 2);
+      LineDiff.marks(GUT.on ? g.hunks : NO_HUNKS, first, first + len, buf.lines.length, gOut);
+      for (let i = 0; i < len; i++) {
+        const el = nodes[i], code = gOut[i];
+        if (el._g !== code) writeMark(el, code);
+      }
+    } catch (err) {
+      console.warn('paintGut', err);
+      gutKill(g);
+    }
+  }
+
   /* ----------------------------------------------------------- scheduling */
 
   let flags = 0, raf = 0, errs = 0, errLogged = false, dead = false;
@@ -773,6 +1010,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     let recs = null;
     if (!all) { recs = Doc.since(buf, st.seen); if (recs === null) all = true; }
     st.seen = doc.seq;
+    gutSync(buf, view);   // every state: size limit, first baseline request, hunk mapping (model only)
     const dirty = [], fix = [];
     let splice = null;
     if (!all && recs.length) {
@@ -856,6 +1094,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
         if (el._lvl !== lvl) setLvl(el, lvl);
       }
     }
+    paintGut(buf);   // always: compares every window node with the model, so recycled/rebound nodes self-correct
 
     // 9. decorations (computed geometry, visible lines only)
     const wf = first, wl = first + len;
@@ -1552,6 +1791,13 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
 
   on(codeEl, 'pointerdown', (e) => {
     if (e.button !== 0 || !active) return;
+    // click on a git marker (left 10 px of the gutter of a marked row): open the diff; selection and lastClick stay
+    const gln = e.target.closest?.('.ln');
+    if (gln && gln.parentNode._g && Engine.onGutterClick && e.clientX - gln.getBoundingClientRect().left <= 10) {
+      e.preventDefault();
+      Engine.onGutterClick(active.id);
+      return;
+    }
     dragEnd?.();
     const now = performance.now();
     const same = now - lastClick.t < 400
@@ -2150,6 +2396,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
       active = buf;
       active.shown++;
       st = viewState(buf, id, opts.from);
+      gutOnShow(buf);
     } else if (M.visible) {
       st.scrollTop = M.sTop;
       st.scrollLeft = M.sLeft;
@@ -2283,6 +2530,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     get visible() { return M.visible; },
     show, clear, focus, relayout, restoreScroll, snapScroll, applyScroll, run: runLineCmd, reveal, scrollToLine, refresh, paintStatus,
     docChanged, lexChanged, flushPending, destroy,
+    gutChanged() { schedule(FL.GUT); },
     nodeCount: () => nodes.length,
     winRange: () => ({ a: first, b: first + nodes.length }),
     keepRange: () => { const sc = Math.max(1, Math.ceil(M.vh / M.lh)); return { a: Math.max(0, first - 2 * sc), b: first + nodes.length + 2 * sc }; },
@@ -2475,7 +2723,10 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     Engine.onDirty?.(buf.id, false);
     if (!TAURI) return Promise.resolve();
     return invoke('write_file', { path: buf.path, contents: buf.lines.join('\n') })
-      .catch((e) => { buf.dirty = true; Engine.onDirty?.(buf.id, true); throw e; });
+      .then(
+        () => { try { Engine.onSaved?.(buf.id); } catch (err) { console.warn('onSaved', err); } },
+        (e) => { buf.dirty = true; Engine.onDirty?.(buf.id, true); throw e; },
+      );
   }
 
   // fire-and-forget callers: failure is already reflected by the restored dirty dot
@@ -2511,7 +2762,10 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     Complete.setLang(buf.idx, buf.lang);   // identifier rules are per language
     buf.unit = unitFor(buf.lang);
     Lexer.setLang(buf.lex, Lang.def(buf.lang), buf.lines.length);   // the language may have changed
+    const stale = buffers.get(newId);
+    if (stale && stale !== buf) gutDispose(stale);
     buffers.set(newId, buf);          // overwrites a stale buffer left by a closed tab
+    gutReset(buf);                    // the HEAD baseline belonged to the old path
     for (const v of viewsShowing(buf)) v.refresh();
     return true;
   }
@@ -2523,6 +2777,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
       if (id === path || id.startsWith(`${path}/`)) {
         const buf = buffers.get(id);
         for (const v of viewsShowing(buf)) v.clear();
+        gutDispose(buf);
         buffers.delete(id);
         removed.push(id);
       }
@@ -2546,6 +2801,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     buf.undo.length = 0; buf.redo.length = 0; buf._coal = null;
     buf.rev++;
     applySizeGuards(buf);
+    if (buf.gut.state === 'ok' || buf.gut.state === 'added') { buf.gut.need = true; gutArm(buf, 0); }   // diff the new text against the current baseline
     const guard = (buf.readOnly ? 2 : 0) | (buf.notice ? 1 : 0);
     for (const s of buf.vs.values()) { clampSelObj(s.sel, buf.lines); s.goalCol = null; }
     clampSelObj(buf.sel0, buf.lines);
@@ -2556,6 +2812,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     return 'reloaded';
   }
   function reset() {
+    for (const b of buffers.values()) gutDispose(b);
     buffers.clear();
     for (const v of views.values()) v.clear();
   }
@@ -2635,6 +2892,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
   function release(id) {
     const buf = buffers.get(id);
     if (!buf || buf.shown > 0) return false;
+    gutDispose(buf);
     buffers.delete(id);
     return true;
   }
@@ -2676,8 +2934,12 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
       buffers.set(id, buf);
       return true;
     },
+    gutter,
     onSel: null,
     onDirty: null,
+    onSaved: null,         // (id) after a successful write_file
+    onGutterNeed: null,    // (ids, needEntries) => Promise: a shown buffer needs its HEAD baseline (app.js)
+    onGutterClick: null,   // (id): click on a gutter marker (app.js opens the diff)
     get activeView() { return activeView?.id ?? null; },
     get activeId() { return activeView?.buf?.id ?? null; },
   };

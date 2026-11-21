@@ -301,10 +301,144 @@ pub fn run_git(root: &Path, args: &[&str], opts: Opts) -> Result<GitOut, String>
     Ok(GitOut { code: if truncated { Some(0) } else { status.code() }, stdout, stderr, truncated })
 }
 
+/* ------------------------------------------------------ HEAD baselines (gutter) */
+
+pub const MAX_BASE_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_BASE_PATHS: usize = 64;
+/// Total blob bytes requested from one `cat-file --batch`.
+pub const MAX_BATCH_BYTES: usize = 16 * 1024 * 1024;
+const BINARY_SNIFF: usize = 8000;
+
+/// Result per requested path. `status`: ok | missing | binary | large | skip | norepo.
+/// `text` is only filled for `ok`.
+#[derive(Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitBase {
+    pub status: String,
+    pub text: String,
+}
+
+impl GitBase {
+    pub fn new(status: &str) -> GitBase {
+        GitBase { status: status.to_string(), text: String::new() }
+    }
+}
+
+/// One line of `git cat-file --batch-check` output. Tree/commit/ambiguous map to `Other`.
+#[derive(Debug, PartialEq)]
+pub enum BatchLine {
+    Blob { oid: String, size: u64 },
+    Missing,
+    Other,
+}
+
+fn is_hex_oid(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Parse `--batch-check` output: exactly one line per input, `None` on a count mismatch.
+pub fn parse_batch_check(raw: &str, n: usize) -> Option<Vec<BatchLine>> {
+    let mut lines: Vec<&str> = raw.split('\n').collect();
+    if lines.last() == Some(&"") {
+        lines.pop();
+    }
+    if lines.len() != n {
+        return None;
+    }
+    Some(
+        lines
+            .into_iter()
+            .map(|l| {
+                let t: Vec<&str> = l.split(' ').collect();
+                if t.len() == 3 && is_hex_oid(t[0]) && t[1] == "blob" {
+                    if let Ok(size) = t[2].parse::<u64>() {
+                        return BatchLine::Blob { oid: t[0].to_string(), size };
+                    }
+                }
+                if l.ends_with(" missing") {
+                    BatchLine::Missing
+                } else {
+                    BatchLine::Other
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Same heuristic as git: a NUL byte in the first 8000 bytes.
+pub fn looks_binary(bytes: &[u8]) -> bool {
+    bytes.iter().take(BINARY_SNIFF).any(|&b| b == 0)
+}
+
+/// Parse `cat-file --batch` output for blobs of known sizes: `<oid> blob <size>\n<bytes>\n`
+/// per object, in order. `None` when a header or length does not match.
+pub fn parse_batch_blobs(raw: &[u8], sizes: &[u64]) -> Option<Vec<Vec<u8>>> {
+    let mut pos = 0usize;
+    let mut out = Vec::with_capacity(sizes.len());
+    for &size in sizes {
+        let nl = raw.get(pos..)?.iter().position(|&b| b == b'\n')? + pos;
+        let head = std::str::from_utf8(&raw[pos..nl]).ok()?;
+        let t: Vec<&str> = head.split(' ').collect();
+        if t.len() != 3 || !is_hex_oid(t[0]) || t[1] != "blob" || t[2].parse::<u64>().ok()? != size {
+            return None;
+        }
+        let start = nl + 1;
+        let end = start.checked_add(usize::try_from(size).ok()?)?;
+        if raw.get(end) != Some(&b'\n') {
+            return None;
+        }
+        out.push(raw[start..end].to_vec());
+        pos = end + 1;
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    const OID: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[test]
+    fn batch_check_parse() {
+        let raw = format!("{OID} blob 12\nHEAD:./gone missing\n{OID} tree 0\nHEAD:./a blob 5 missing\nHEAD:./x ambiguous\n");
+        let v = parse_batch_check(&raw, 5).unwrap();
+        assert_eq!(v[0], BatchLine::Blob { oid: OID.to_string(), size: 12 });
+        assert_eq!(v[1], BatchLine::Missing);
+        assert_eq!(v[2], BatchLine::Other);
+        assert_eq!(v[3], BatchLine::Missing);
+        assert_eq!(v[4], BatchLine::Other);
+        assert!(parse_batch_check(&raw, 4).is_none());
+        assert!(parse_batch_check(&raw, 6).is_none());
+        assert_eq!(parse_batch_check("", 0).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn batch_blobs_parse() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(format!("{OID} blob 5\na\nb\0c\n").as_bytes());
+        raw.extend_from_slice(format!("{OID} blob 0\n\n").as_bytes());
+        raw.extend_from_slice(format!("{OID} blob 2\n\n\n\n").as_bytes());
+        let v = parse_batch_blobs(&raw, &[5, 0, 2]).unwrap();
+        assert_eq!(v[0], b"a\nb\0c");
+        assert!(v[1].is_empty());
+        assert_eq!(v[2], b"\n\n");
+        assert!(parse_batch_blobs(&raw, &[4, 0, 2]).is_none(), "wrong length");
+        assert!(parse_batch_blobs(&raw, &[5, 0, 2, 1]).is_none(), "missing entry");
+        assert!(parse_batch_blobs(b"zz blob 1\nx\n", &[1]).is_none(), "bad header");
+        assert!(parse_batch_blobs(format!("{OID} blob 3\nabc").as_bytes(), &[3]).is_none(), "no trailing newline");
+        assert!(parse_batch_blobs(b"", &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn binary_sniff() {
+        assert!(looks_binary(&[1, 0, 2]));
+        assert!(!looks_binary(b"text\nonly"));
+        let mut late = vec![b'a'; 8000];
+        late.push(0);
+        assert!(!looks_binary(&late));
+    }
 
     #[test]
     fn porcelain_basic() {

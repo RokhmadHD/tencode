@@ -97,5 +97,24 @@ for (const t of THEMES) {
   }
   console.log(t.padEnd(9), cells.join(' '));
 }
+// editor gutter markers (--gutter-add/mod/del alias --git-new/--git-mod/--error): non-text contrast >= 3 (WCAG 1.4.11)
+// against --bg-editor; they are 3 px wide shapes, so check the aliases are still plain var() references too.
+console.log('gutter');
+const aliases = { 'gutter-add': 'git-new', 'gutter-mod': 'git-mod', 'gutter-del': 'error' };
+for (const [tok, src] of Object.entries(aliases)) {
+  if (!new RegExp(`--${tok}:\\s*var\\(--${src}\\)`).test(css)) { fail++; console.log(`--${tok} must be var(--${src})!`); }
+}
+for (const t of THEMES) {
+  const b = block(t);
+  const ed = hex(b, 'bg-editor');
+  const cells = [];
+  for (const [tok, src] of Object.entries(aliases)) {
+    const r = ratio(hex(b, src), ed);
+    const bad = r < 3;
+    if (bad) fail++;
+    cells.push(`${tok}=${r.toFixed(1)}${bad ? '!' : ''}`);
+  }
+  console.log(t.padEnd(9), cells.join(' '));
+}
 console.log(fail ? `FAIL: ${fail} pair(s) below 4.5` : 'OK: all pairs >= 4.5 (* = exempt black on dark)');
 process.exit(fail ? 1 : 0);

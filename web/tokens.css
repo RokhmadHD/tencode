@@ -514,4 +514,8 @@
   --diff-add-bg: color-mix(in srgb, var(--git-new) 16%, transparent);
   --diff-del-bg: color-mix(in srgb, var(--error) 16%, transparent);
   --diff-hunk-bg: var(--accent-soft);
+  /* editor gutter markers (git) */
+  --gutter-add: var(--git-new);
+  --gutter-mod: var(--git-mod);
+  --gutter-del: var(--error);
 }
