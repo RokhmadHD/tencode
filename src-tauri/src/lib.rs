@@ -540,17 +540,22 @@ async fn git_unstage_all(state: State<'_, WorkspaceRoot>) -> Result<(), String> 
 #[tauri::command]
 async fn git_discard(state: State<'_, WorkspaceRoot>, path: String, untracked: bool) -> Result<(), String> {
     let root = state_root(&state)?;
-    git_blocking(move || {
-        git_inside(&root)?;
-        let rel = git_util::resolve_git_path(&root, &path)?;
-        let args: Vec<&str> = if untracked {
-            vec!["clean", "-f", "-q", "--", rel.as_str()]
-        } else {
-            vec!["restore", "--worktree", "--", rel.as_str()]
-        };
-        git_must(git_util::run_git(&root, &args, Opts::new())?).map(|_| ())
-    })
-    .await
+    git_blocking(move || git_discard_in(&root, &path, untracked)).await
+}
+
+fn git_discard_in(root: &Path, path: &str, untracked: bool) -> Result<(), String> {
+    git_inside(root)?;
+    let rel = git_util::resolve_git_path(root, path)?;
+    // Files only: a directory would be restored/cleaned wholesale (symlinks count as files).
+    if fs::symlink_metadata(root.join(&rel)).is_ok_and(|m| m.is_dir()) {
+        return Err("Discard works on files only".to_string());
+    }
+    let args: Vec<&str> = if untracked {
+        vec!["clean", "-f", "-q", "--", rel.as_str()]
+    } else {
+        vec!["restore", "--worktree", "--", rel.as_str()]
+    };
+    git_must(git_util::run_git(root, &args, Opts::new())?).map(|_| ())
 }
 
 fn git_commit_in(root: &Path, message: &str) -> Result<String, String> {
@@ -2033,6 +2038,21 @@ mod git_tests {
         assert!(git_stage_in(r, &[]).is_err());
         assert!(git_diff_in(r, "relative", false, false).is_err());
 
+        // discard: tracked modification, untracked file, directory refused
+        git_discard_in(r, &p(&r.join("a.txt")), false).unwrap();
+        assert_eq!(fs::read_to_string(r.join("a.txt")).unwrap(), "one\ntwo\n");
+        fs::write(r.join("a.txt"), "changed\n").unwrap();
+        git_discard_in(r, &p(&r.join("a.txt")), false).unwrap();
+        assert_eq!(fs::read_to_string(r.join("a.txt")).unwrap(), "one\ntwo\n");
+        fs::write(r.join("junk.txt"), "j\n").unwrap();
+        git_discard_in(r, &p(&r.join("junk.txt")), true).unwrap();
+        assert!(!r.join("junk.txt").exists());
+        fs::create_dir_all(r.join("dd")).unwrap();
+        fs::write(r.join("dd/k.txt"), "k\n").unwrap();
+        assert_eq!(git_discard_in(r, &p(&r.join("dd")), true).unwrap_err(), "Discard works on files only");
+        assert!(r.join("dd/k.txt").exists());
+        assert!(git_discard_in(r, &p(&home.join("x")), false).is_err());
+        let _ = fs::remove_dir_all(r.join("dd"));
         // workspace = subfolder of the repo: prefix stripped, outside entries dropped
         fs::create_dir_all(r.join("sub")).unwrap();
         fs::write(r.join("sub/in.txt"), "x\n").unwrap();
