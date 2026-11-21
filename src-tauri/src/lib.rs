@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use tauri::State;
 use walkdir::WalkDir;
 
+mod git_util;
 mod term_util;
 
 /// Directory trees excluded from project search (managed/noisy output).
@@ -100,6 +101,14 @@ pub fn run() {
             list_files,
             search_project,
             git_status,
+            git_changes,
+            git_diff,
+            git_stage,
+            git_unstage,
+            git_stage_all,
+            git_unstage_all,
+            git_discard,
+            git_commit,
             load_session,
             save_session,
             set_root,
@@ -345,6 +354,249 @@ fn map_status(xy: &str) -> &'static str {
         }
     }
     "M"
+}
+
+/* ------------------------------------------------------------ git panel */
+
+use git_util::{GitDiff, GitEntry, Opts};
+
+const NOT_REPO: &str = "Not a git repository";
+const NO_IDENTITY: &str = "Git identity not set. Run: git config --global user.name \"Your Name\" and git config --global user.email \"you@example.com\"";
+
+fn git_inside(root: &Path) -> Result<(), String> {
+    let out = git_util::run_git(root, &["rev-parse", "--is-inside-work-tree"], Opts { read_only: true, ..Opts::new() })?;
+    if out.ok() && out.out_str() == "true" {
+        Ok(())
+    } else {
+        Err(NOT_REPO.to_string())
+    }
+}
+
+/// Fail with git's stderr unless the command succeeded.
+fn git_must(out: git_util::GitOut) -> Result<git_util::GitOut, String> {
+    if out.ok() {
+        Ok(out)
+    } else {
+        Err(git_util::clip_error(&out.stderr))
+    }
+}
+
+fn git_rels(root: &Path, paths: &[String]) -> Result<Vec<String>, String> {
+    if paths.is_empty() {
+        return Err("No files".to_string());
+    }
+    if paths.len() > git_util::MAX_PATHS {
+        return Err("Too many files".to_string());
+    }
+    paths.iter().map(|p| git_util::resolve_git_path(root, p)).collect()
+}
+
+fn git_has_head(root: &Path) -> bool {
+    git_util::run_git(root, &["rev-parse", "--verify", "-q", "HEAD"], Opts { read_only: true, ..Opts::new() })
+        .is_ok_and(|o| o.ok())
+}
+
+/// Status with both columns. Non-repo or missing git means "no changes".
+fn git_changes_in(root: &Path) -> Vec<GitEntry> {
+    if git_inside(root).is_err() {
+        return vec![];
+    }
+    let ro = || Opts { read_only: true, ..Opts::new() };
+    let prefix = git_util::run_git(root, &["rev-parse", "--show-prefix"], ro())
+        .ok()
+        .filter(|o| o.ok())
+        .map(|o| o.out_str())
+        .unwrap_or_default();
+    let Ok(out) = git_util::run_git(root, &["status", "--porcelain=v1", "-z", "--untracked-files=all"], ro()) else {
+        return vec![];
+    };
+    if !out.ok() {
+        return vec![];
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    git_util::strip_prefix_entries(git_util::parse_porcelain(&raw), &prefix)
+}
+
+async fn git_blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn git_changes(state: State<'_, WorkspaceRoot>) -> Result<Vec<GitEntry>, String> {
+    let root = state_root(&state)?;
+    git_blocking(move || Ok(git_changes_in(&root))).await
+}
+
+fn git_diff_in(root: &Path, path: &str, staged: bool, untracked: bool) -> Result<GitDiff, String> {
+    git_inside(root)?;
+    let rel = git_util::resolve_git_path(root, path)?;
+    let cap = Some(git_util::MAX_DIFF_BYTES);
+    let base = ["--no-color", "--no-ext-diff", "--no-textconv", "-U3"];
+    let out = if untracked {
+        let full = root.join(&rel);
+        if fs::symlink_metadata(&full).is_ok_and(|m| m.is_file()) {
+            let mut head = [0u8; 8192];
+            let n = fs::File::open(&full)
+                .and_then(|mut f| io::Read::read(&mut f, &mut head))
+                .map_err(|e| e.to_string())?;
+            if head[..n].contains(&0) {
+                return Ok(GitDiff { text: String::new(), binary: true, truncated: false, empty: false });
+            }
+        }
+        let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        let args = ["diff", "--no-index", "--no-color", "--no-ext-diff", "--no-textconv", "-U3", "--", null, rel.as_str()];
+        git_util::run_git(root, &args, Opts { cap, read_only: true, ..Opts::new() })?
+    } else {
+        let mut args = vec!["diff"];
+        if staged {
+            args.push("--cached");
+        }
+        args.extend(base);
+        args.push("--");
+        args.push(rel.as_str());
+        git_util::run_git(root, &args, Opts { cap, read_only: true, ..Opts::new() })?
+    };
+    // --no-index exits 1 when the files differ.
+    let fine = out.ok() || (untracked && out.code == Some(1));
+    if !fine {
+        return Err(git_util::clip_error(&out.stderr));
+    }
+    let truncated = out.truncated;
+    let text = git_util::cap_text(out.stdout, truncated);
+    let binary = git_util::is_binary_diff(&text);
+    let empty = text.is_empty() && !binary;
+    Ok(GitDiff { text: if binary { String::new() } else { text }, binary, truncated: truncated && !binary, empty })
+}
+
+#[tauri::command]
+async fn git_diff(
+    state: State<'_, WorkspaceRoot>,
+    path: String,
+    staged: bool,
+    untracked: bool,
+) -> Result<GitDiff, String> {
+    let root = state_root(&state)?;
+    git_blocking(move || git_diff_in(&root, &path, staged, untracked)).await
+}
+
+fn git_stage_in(root: &Path, paths: &[String]) -> Result<(), String> {
+    git_inside(root)?;
+    let rels = git_rels(root, paths)?;
+    let mut args = vec!["add", "-A", "--"];
+    args.extend(rels.iter().map(String::as_str));
+    git_must(git_util::run_git(root, &args, Opts::new())?).map(|_| ())
+}
+
+fn git_unstage_in(root: &Path, paths: &[String]) -> Result<(), String> {
+    git_inside(root)?;
+    let rels = git_rels(root, paths)?;
+    let mut args = if git_has_head(root) { vec!["restore", "--staged", "--"] } else { vec!["rm", "--cached", "-r", "-q", "--"] };
+    args.extend(rels.iter().map(String::as_str));
+    git_must(git_util::run_git(root, &args, Opts::new())?).map(|_| ())
+}
+
+#[tauri::command]
+async fn git_stage(state: State<'_, WorkspaceRoot>, paths: Vec<String>) -> Result<(), String> {
+    let root = state_root(&state)?;
+    git_blocking(move || git_stage_in(&root, &paths)).await
+}
+
+#[tauri::command]
+async fn git_unstage(state: State<'_, WorkspaceRoot>, paths: Vec<String>) -> Result<(), String> {
+    let root = state_root(&state)?;
+    git_blocking(move || git_unstage_in(&root, &paths)).await
+}
+
+#[tauri::command]
+async fn git_stage_all(state: State<'_, WorkspaceRoot>) -> Result<(), String> {
+    let root = state_root(&state)?;
+    git_blocking(move || {
+        git_inside(&root)?;
+        // `.` limits to the workspace folder when it is a subfolder of the repo.
+        git_must(git_util::run_git(&root, &["add", "-A", "--", "."], Opts::new())?).map(|_| ())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn git_unstage_all(state: State<'_, WorkspaceRoot>) -> Result<(), String> {
+    let root = state_root(&state)?;
+    git_blocking(move || {
+        git_inside(&root)?;
+        let args: &[&str] = if git_has_head(&root) {
+            &["restore", "--staged", "--", "."]
+        } else {
+            &["rm", "--cached", "-r", "-q", "--", "."]
+        };
+        git_must(git_util::run_git(&root, args, Opts::new())?).map(|_| ())
+    })
+    .await
+}
+
+/// Discard worktree changes of one file. Tracked: restore from the index. Untracked: `git clean -f`
+/// (files only, never ignored files or directories). The frontend asks for confirmation.
+#[tauri::command]
+async fn git_discard(state: State<'_, WorkspaceRoot>, path: String, untracked: bool) -> Result<(), String> {
+    let root = state_root(&state)?;
+    git_blocking(move || {
+        git_inside(&root)?;
+        let rel = git_util::resolve_git_path(&root, &path)?;
+        let args: Vec<&str> = if untracked {
+            vec!["clean", "-f", "-q", "--", rel.as_str()]
+        } else {
+            vec!["restore", "--worktree", "--", rel.as_str()]
+        };
+        git_must(git_util::run_git(&root, &args, Opts::new())?).map(|_| ())
+    })
+    .await
+}
+
+fn git_commit_in(root: &Path, message: &str) -> Result<String, String> {
+    let msg = message.trim();
+    if msg.is_empty() {
+        return Err("Commit message is empty".to_string());
+    }
+    if msg.len() > 10_000 {
+        return Err("Commit message is too long (max 10,000 bytes)".to_string());
+    }
+    if msg.contains('\0') {
+        return Err("Commit message cannot contain NUL".to_string());
+    }
+    git_inside(root)?;
+    // exit 1 = differences exist, i.e. something is staged
+    let staged = git_util::run_git(root, &["diff", "--cached", "--quiet"], Opts { read_only: true, ..Opts::new() })?;
+    match staged.code {
+        Some(1) => {}
+        Some(0) => return Err("Nothing staged to commit".to_string()),
+        _ => return Err(git_util::clip_error(&staged.stderr)),
+    }
+    let ident = git_util::run_git(root, &["var", "GIT_COMMITTER_IDENT"], Opts { read_only: true, ..Opts::new() })?;
+    if !ident.ok() {
+        return Err(NO_IDENTITY.to_string());
+    }
+    let body = format!("{msg}\n");
+    let out = git_util::run_git(root, &["commit", "-F", "-"], Opts { stdin: Some(body.as_bytes()), ..Opts::new() })?;
+    if !out.ok() {
+        let all = format!("{}\n{}", out.stderr, out.out_str());
+        if all.contains("Please tell me who you are") || all.contains("empty ident") || all.contains("unable to auto-detect") {
+            return Err(NO_IDENTITY.to_string());
+        }
+        let e = git_util::clip_error(&out.stderr);
+        return Err(if out.stderr.trim().is_empty() { git_util::clip_error(&out.out_str()) } else { e });
+    }
+    let short = git_util::run_git(root, &["rev-parse", "--short", "HEAD"], Opts { read_only: true, ..Opts::new() })
+        .map(|o| o.out_str())
+        .unwrap_or_default();
+    let first = msg.lines().next().unwrap_or("");
+    Ok(format!("{short} {first}").trim().to_string())
+}
+
+#[tauri::command]
+async fn git_commit(state: State<'_, WorkspaceRoot>, message: String) -> Result<String, String> {
+    let root = state_root(&state)?;
+    git_blocking(move || git_commit_in(&root, &message)).await
 }
 
 fn session_path(root: &str) -> PathBuf {
@@ -1663,5 +1915,132 @@ mod term_tests {
         if let Some(pid) = session.pid {
             signal_session(pid, Sig::Kill);
         }
+    }
+}
+
+#[cfg(test)]
+mod git_tests {
+    use super::*;
+
+    fn sh_git(dir: &Path, args: &[&str]) -> String {
+        let o = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+        assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    }
+    fn p(x: &Path) -> String {
+        x.to_string_lossy().into_owned()
+    }
+    fn st(root: &Path) -> Vec<(String, String, String)> {
+        git_changes_in(root).into_iter().map(|e| (e.path, e.index, e.worktree)).collect()
+    }
+    fn t(a: &str, b: &str, c: &str) -> (String, String, String) {
+        (a.to_string(), b.to_string(), c.to_string())
+    }
+
+    /// One test (env vars are process-wide): real git in a temp repo.
+    #[test]
+    fn git_flow_end_to_end() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let base = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("tencode-git-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let repo = base.join("repo");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        std::env::set_var("HOME", &home);
+        std::env::set_var("XDG_CONFIG_HOME", &home);
+        std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
+        std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+        for k in ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "EMAIL"] {
+            std::env::remove_var(k);
+        }
+        sh_git(&repo, &["init", "-q"]);
+        sh_git(&repo, &["config", "user.useConfigOnly", "true"]);
+        let r = &repo;
+
+        // non-repo
+        assert!(git_changes_in(&home).is_empty());
+        assert_eq!(git_stage_in(&home, &[p(&home.join("x"))]).unwrap_err(), NOT_REPO);
+
+        fs::write(r.join("a.txt"), "one\ntwo\n").unwrap();
+        fs::write(r.join("-dash.txt"), "d\n").unwrap();
+        fs::write(r.join("sp ace \u{e9}.txt"), "u\n").unwrap();
+        fs::write(r.join("bin.dat"), [0u8, 1, 2, 0, 3]).unwrap();
+        assert_eq!(st(r).len(), 4);
+        assert!(st(r).contains(&t("a.txt", "", "?")));
+
+        // untracked diff, binary, text
+        let d = git_diff_in(r, &p(&r.join("a.txt")), false, true).unwrap();
+        assert!(d.text.contains("+one") && !d.binary && !d.empty);
+        let d = git_diff_in(r, &p(&r.join("bin.dat")), false, true).unwrap();
+        assert!(d.binary && d.text.is_empty());
+
+        // commit refused: empty message, nothing staged
+        assert_eq!(git_commit_in(r, "  \n").unwrap_err(), "Commit message is empty");
+        assert_eq!(git_commit_in(r, "x").unwrap_err(), "Nothing staged to commit");
+
+        // stage (including dash / unicode names), staged diff on a repo without commits
+        git_stage_in(r, &[p(&r.join("a.txt")), p(&r.join("-dash.txt")), p(&r.join("sp ace \u{e9}.txt"))]).unwrap();
+        assert!(st(r).contains(&t("a.txt", "A", "")));
+        let d = git_diff_in(r, &p(&r.join("a.txt")), true, false).unwrap();
+        assert!(d.text.contains("+two"));
+        // unstage without HEAD
+        git_unstage_in(r, &[p(&r.join("-dash.txt"))]).unwrap();
+        assert!(st(r).contains(&t("-dash.txt", "", "?")));
+
+        // identity not set
+        assert_eq!(git_commit_in(r, "first").unwrap_err(), NO_IDENTITY);
+        std::env::set_var("GIT_AUTHOR_NAME", "T");
+        std::env::set_var("GIT_AUTHOR_EMAIL", "t@example.com");
+        std::env::set_var("GIT_COMMITTER_NAME", "T");
+        std::env::set_var("GIT_COMMITTER_EMAIL", "t@example.com");
+        let msg = git_commit_in(r, "-first line\n\nbody").unwrap();
+        assert!(msg.ends_with("-first line"), "{msg}");
+        assert_eq!(sh_git(r, &["log", "-1", "--format=%B"]).trim(), "-first line\n\nbody");
+        assert!(st(r).contains(&t("-dash.txt", "", "?")));
+
+        // modify, diff, stage, unstage
+        fs::write(r.join("a.txt"), "one\nTWO\n").unwrap();
+        assert!(st(r).contains(&t("a.txt", "", "M")));
+        let d = git_diff_in(r, &p(&r.join("a.txt")), false, false).unwrap();
+        assert!(d.text.contains("-two") && d.text.contains("+TWO"));
+        git_stage_in(r, &[p(&r.join("a.txt"))]).unwrap();
+        assert!(st(r).contains(&t("a.txt", "M", "")));
+        git_unstage_in(r, &[p(&r.join("a.txt"))]).unwrap();
+        assert!(st(r).contains(&t("a.txt", "", "M")));
+
+        // deleted file: diff, stage deletion, unstage
+        fs::remove_file(r.join("a.txt")).unwrap();
+        assert!(st(r).contains(&t("a.txt", "", "D")));
+        assert!(git_diff_in(r, &p(&r.join("a.txt")), false, false).unwrap().text.contains("-one"));
+        git_stage_in(r, &[p(&r.join("a.txt"))]).unwrap();
+        assert!(st(r).contains(&t("a.txt", "D", "")));
+        git_unstage_in(r, &[p(&r.join("a.txt"))]).unwrap();
+        assert!(st(r).contains(&t("a.txt", "", "D")));
+
+        // large diff is capped
+        let big: String = (0..60_000).map(|i| format!("line number {i} with some padding text\n")).collect();
+        fs::write(r.join("big.txt"), &big).unwrap();
+        let d = git_diff_in(r, &p(&r.join("big.txt")), false, true).unwrap();
+        assert!(d.truncated && d.text.len() <= git_util::MAX_DIFF_BYTES && d.text.ends_with('\n'));
+
+        // outside paths refused
+        assert!(git_stage_in(r, &[p(&home.join("x"))]).is_err());
+        assert!(git_stage_in(r, &[]).is_err());
+        assert!(git_diff_in(r, "relative", false, false).is_err());
+
+        // workspace = subfolder of the repo: prefix stripped, outside entries dropped
+        fs::create_dir_all(r.join("sub")).unwrap();
+        fs::write(r.join("sub/in.txt"), "x\n").unwrap();
+        let sub = r.join("sub");
+        assert_eq!(st(&sub), vec![t("in.txt", "", "?")]);
+        git_stage_in(&sub, &[p(&sub.join("in.txt"))]).unwrap();
+        assert_eq!(st(&sub), vec![t("in.txt", "A", "")]);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

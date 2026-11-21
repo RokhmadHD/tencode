@@ -74,5 +74,28 @@ for (const t of THEMES) {
   }
   console.log(t.padEnd(9), cells.join(' '));
 }
+// git diff overlay: tokens.css derives --diff-add-bg / --diff-del-bg as 16% git-new / error over the editor
+// background and --diff-hunk-bg = --accent-soft. Code text and line numbers on those rows.
+console.log('diff');
+for (const t of THEMES) {
+  const b = block(t);
+  const ed = hex(b, 'bg-editor');
+  const addBg = over(hex(b, 'git-new'), 0.16, ed), delBg = over(hex(b, 'error'), 0.16, ed);
+  const soft = hex8(b, 'accent-soft');
+  const hunkBg = over(soft.rgb, soft.a, ed);
+  const txt = hex(b, 'text'), mut = hex(b, 'text-muted');
+  const pairs = {
+    'text/add': [txt, addBg], 'text/del': [txt, delBg], 'text/ctx': [txt, ed],
+    'hunk/text': [txt, hunkBg], 'lineno/add (>=3)': [mut, addBg], 'lineno/del (>=3)': [mut, delBg],
+  };
+  const cells = [];
+  for (const [k, [fg, bg]] of Object.entries(pairs)) {
+    const r = ratio(fg, bg);
+    const bad = r < (k.includes('>=3') ? 3 : 4.5);
+    if (bad) fail++;
+    cells.push(`${k}=${r.toFixed(1)}${bad ? '!' : ''}`);
+  }
+  console.log(t.padEnd(9), cells.join(' '));
+}
 console.log(fail ? `FAIL: ${fail} pair(s) below 4.5` : 'OK: all pairs >= 4.5 (* = exempt black on dark)');
 process.exit(fail ? 1 : 0);

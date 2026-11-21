@@ -78,6 +78,7 @@ body {
 }
 /* #groups holds every editor group (each with its own tab bar + breadcrumb) */
 #groups,
+#diffview,
 .settings-view,
 .welcome-view  { grid-area: 1 / 1; }
 .resizer-h     { grid-area: 2 / 1; }
@@ -114,7 +115,10 @@ body {
 .app.zen .sidebar,
 .app.zen .resizer-v,
 .app.zen .resizer-h,
-.app.zen .panel { display: none; }
+.app.zen .panel,
+.app.zen .diffview,
+.app.screen-settings .diffview,
+.app.screen-welcome .diffview { display: none; }
 .app.zen .workspace { grid-template-rows: minmax(0, 1fr); }
 /* zen: only the focused group, without its tab bar / breadcrumb (no blank band above it) */
 .app.zen .egroup { grid-template-rows: minmax(0, 1fr); }

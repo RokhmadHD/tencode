@@ -181,6 +181,7 @@ const hasTab = (id) => !!window.Split?.hasTab(id);
 
 // focus a tab: in the active group when it holds the file, otherwise in the first group that does
 function activateTab(id) {
+  closeDiff();                                   // the editor comes back over the git diff
   const S = window.Split;
   const gids = S ? S.groupsOf(id) : [];
   if (!gids.length) return;
@@ -266,7 +267,7 @@ function wireFile(n) {
 // browser keeps the static mock tree; Tauri rebuilds it in bootTauri()
 if (!TAURI) {
   $$('.node.folder').forEach(wireFolder);
-  $$('.node.file').forEach(wireFile);
+  $$('.node.file:not(.git-row)').forEach(wireFile);
 }
 
 /* ================================================ tauri: workspace fs === */
@@ -286,7 +287,7 @@ function gitDotHtml(p) {
 
 // stamp git dots on every rendered file node (tree + source control list)
 function refreshTreeDots() {
-  $$('.tree .node.file[data-path], .git-list .node.file[data-path]').forEach((n) => {
+  $$('.tree .node.file[data-path]').forEach((n) => {
     n.querySelector('.git-dot')?.remove();
     const dot = el(gitDotHtml(toAbs(n.dataset.path)));
     if (dot) n.appendChild(dot);
@@ -456,6 +457,7 @@ async function fetchBranch(branch, path) {
 // open a file from the tree / search / git list: read -> buffer -> tab -> activate
 async function openPath(path, line = null) {
   if (!TAURI || !window.Engine) return;
+  closeDiff();
   if (hasTab(path)) {
     if (state.screen !== 'editor') setScreen('editor');
     activateTab(path);
@@ -486,6 +488,9 @@ async function openFolder() {
   try { localStorage.setItem('tencode-root', root); } catch { /* private mode */ }
   treeCache.clear();
   gitMap = {};
+  gitEntries = [];
+  closeDiff();
+  renderGitPanel();
   window.Engine?.reset();
   window.Split?.reset();
   state.activeTab = null;
@@ -517,15 +522,14 @@ const remapPath = (p, oldP, newP) =>
 // a single toast element, reused; text is always set via textContent
 let noticeTimer = null;
 function showNotice(text) {
-  const t = $('.tree-toast');
-  if (!t) return;
-  t.textContent = text;
-  t.hidden = false;
-  requestAnimationFrame(() => t.classList.add('show'));
+  const ts = $$('.tree-toast');            // one per sidebar view that has one (Explorer, Source Control)
+  if (!ts.length) return;
+  ts.forEach((t) => { t.textContent = text; t.hidden = false; });
+  requestAnimationFrame(() => ts.forEach((t) => t.classList.add('show')));
   clearTimeout(noticeTimer);
   noticeTimer = setTimeout(() => {
-    t.classList.remove('show');
-    noticeTimer = setTimeout(() => { t.hidden = true; }, 160);
+    ts.forEach((t) => t.classList.remove('show'));
+    noticeTimer = setTimeout(() => ts.forEach((t) => { t.hidden = true; }), 160);
   }, 4000);
 }
 
@@ -1052,7 +1056,15 @@ const COMMANDS = [
   { g: 'Preferences', icon: 'i-gear', t: 'Theme: Lumen Forest', d: 'Green-tinted dark, sage accent', act: 'themeForest' },
   { g: 'Preferences', icon: 'i-gear', t: 'Theme: Lumen Graphite', d: 'Neutral gray, high contrast', act: 'themeGraphite' },
   { g: 'Preferences', icon: 'i-gear', t: 'Theme: Lumen Dawn', d: 'Warm cream light, teal accent', act: 'themeDawn' },
-  { g: 'Git', icon: 'i-git-branch', t: 'Commit…', d: 'Stage and commit changes', act: 'showGit' },
+  { g: 'Git', icon: 'i-git-branch', t: 'Git: Commit', d: 'Focus the commit message (Ctrl+Enter commits)', act: 'gitCommit' },
+  { g: 'Git', icon: 'i-plus', t: 'Git: Stage All', d: 'Stage every change in the workspace', act: 'gitStageAll' },
+  { g: 'Git', icon: 'i-minus', t: 'Git: Unstage All', d: 'Remove everything from the staging area', act: 'gitUnstageAll' },
+  { g: 'Git', icon: 'i-plus', t: 'Git: Stage Current File', d: 'Stage the active file', act: 'gitStageFile' },
+  { g: 'Git', icon: 'i-minus', t: 'Git: Unstage Current File', d: 'Unstage the active file', act: 'gitUnstageFile' },
+  { g: 'Git', icon: 'i-git-branch', t: 'Git: Open Diff of Current File', d: 'Read-only diff of the active file', act: 'gitOpenDiff' },
+  { g: 'Git', icon: 'i-x', t: 'Git: Close Diff', d: 'Return to the editor', act: 'gitCloseDiff' },
+  { g: 'Git', icon: 'i-reset', t: 'Git: Refresh', d: 'Reload the change list', act: 'gitRefresh' },
+  { g: 'Git', icon: 'i-git-branch', t: 'Git: Show Source Control', d: 'Open the Source Control view', act: 'showGit' },
   { g: 'Git', icon: 'i-git-branch', t: 'Pull', d: 'Fetch and merge from origin', act: 'noop' },
   { g: 'Git', icon: 'i-git-branch', t: 'Push', d: 'Publish commits to origin', act: 'noop' },
   { g: 'Terminal', icon: 'i-terminal', t: 'Terminal: New Terminal', d: 'Spawn a shell in the project root', k: 'newTerm', act: 'termNew' },
@@ -1270,6 +1282,17 @@ const ACTIONS = {
   findInFile: () => window.Engine?.find.open(false),
   replaceInFile: () => window.Engine?.find.open(true),
   showGit: () => showView('git'),
+  gitCommit: () => { showView('git'); $('#git-msg')?.focus(); },
+  gitStageAll: () => stageAll(),
+  gitUnstageAll: () => unstageAll(),
+  gitStageFile: () => gitCurrentFile((e) => e.worktree && !e.conflict, (e) => stageFiles([e]), 'Nothing to stage for'),
+  gitUnstageFile: () => gitCurrentFile((e) => e.index && !e.conflict, (e) => unstageFiles([e]), 'Nothing staged for'),
+  gitOpenDiff: () => gitCurrentFile(() => true, (e) => {
+    showView('git');
+    openDiff(e, !(e.worktree || e.conflict));
+  }, 'No changes in'),
+  gitCloseDiff: () => closeDiff(),
+  gitRefresh: () => refreshGit(),
   openSettings: () => setScreen('settings'),
   themeDark: () => setTheme('dark'),
   themeLight: () => setTheme('light'),
@@ -1509,30 +1532,420 @@ $('#search-replace-toggle').addEventListener('click', () =>
 
 /* ============================================= tauri: git & session === */
 
-// source control pane + tree dots; runs when the view opens and on boot
+/* ------------------------------------------------------- source control */
+// Panel (Staged Changes / Changes), diff overlay, commit. Backend commands: git_changes, git_diff, git_stage,
+// git_unstage, git_stage_all, git_unstage_all, git_discard, git_commit. In the browser (TAURI null) the same code
+// runs against an in-memory mock repo (`mockGitCall`) so the panel and overlay can be previewed and screenshotted.
+// Every write goes through gitOp -> runFileOp (serial with file ops), then ALWAYS refreshes the status.
+
+let gitEntries = [];         // [{ path (relative), index, worktree, conflict, orig }]
+let gitGen = 0;              // anti-stale token for refreshGit
+let diffGen = 0;             // anti-stale token for the diff overlay
+let diffState = null;        // { path, staged, untracked, text } while the overlay is open
+let gitBusy = false;
+const GIT_ORDER = ['M', 'A', 'D', 'R', '?'];
+const GIT_LETTER = { M: 'm', A: 'a', D: 'd', R: 'r', C: 'r', T: 'm', '?': 'u', '!': 'x' };
+const GIT_NAME = { M: 'Modified', A: 'Added', D: 'Deleted', R: 'Renamed', C: 'Copied', T: 'Type changed', '?': 'Untracked', '!': 'Merge conflict' };
+const GIT_ACTS = {
+  open: ['Open File', 'i-file'], discard: ['Discard Changes', 'i-undo'], stage: ['Stage', 'i-plus'], unstage: ['Unstage', 'i-minus'],
+};
+const gitReady = () => !TAURI || fileReady();
+const gitCall = (cmd, args) => (TAURI ? invoke(cmd, args) : mockGitCall(cmd, args || {}));
+const lastDir = (rel) => (rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '');
+
+// one badge letter per file for the tree dots (same precedence the backend's git_status used)
+function gitStatusOf(e) {
+  const s = e.index + e.worktree;
+  for (const f of GIT_ORDER) if (s.includes(f)) return f;
+  return 'M';
+}
+const stagedOf = () => gitEntries.filter((e) => e.index && !e.conflict);
+const changesOf = () => gitEntries.filter((e) => e.conflict || e.worktree);
+
+// source control pane + tree dots; runs when the view opens, on boot and after every git op
 async function refreshGit() {
-  if (!TAURI || !wsRoot) return;
-  let changes;
-  try { changes = await invoke('git_status', { root: wsRoot }); }
-  catch { return; }                              // not a repo / backend error
-  gitMap = {};
-  changes.forEach((c) => { gitMap[c.path] = c.status; });
-  const list = $('.git-list');
-  list.innerHTML = '';
-  changes.forEach((c) => {
-    const name = c.path.slice(c.path.lastIndexOf('/') + 1);
-    const n = el(`<div class="node file" role="treeitem">
-      <span class="tw"></span><svg class="icon ficon"><use href="#${iconFor(name)}"/></svg>
-      <span class="nname">${esc(name)}</span>${gitDotHtml(c.path)}
-    </div>`);
-    n.dataset.path = c.path;
-    n.title = toAbs(c.path);
-    n.addEventListener('click', () => openPath(toAbs(c.path)));
-    list.appendChild(n);
+  if (!gitReady()) return;
+  const gen = ++gitGen;
+  const root = wsRoot;
+  let entries;
+  try { entries = await gitCall('git_changes'); }
+  catch { return; }                              // backend error: keep what is shown
+  if (gen !== gitGen || root !== wsRoot) return; // a newer refresh or another folder won
+  gitEntries = entries;
+  if (TAURI) {
+    gitMap = {};
+    entries.forEach((e) => { gitMap[e.path] = gitStatusOf(e); });
+  }
+  renderGitPanel();
+  if (TAURI) refreshTreeDots();
+  syncDiff();
+}
+
+function gitRowEl(e, staged) {
+  const name = e.path.slice(e.path.lastIndexOf('/') + 1);
+  const dir = lastDir(e.path);
+  const letter = staged ? e.index : e.conflict ? '!' : e.worktree;
+  const acts = staged ? ['unstage'] : e.conflict ? [] : ['discard', 'stage'];
+  if (letter !== 'D' && !(staged && e.index === 'D')) acts.unshift('open');
+  const btns = acts.map((a) => `<button type="button" class="row-act${a === 'discard' ? ' danger' : ''}" data-gact="${a}" tabindex="-1" title="${GIT_ACTS[a][0]}" aria-label="${GIT_ACTS[a][0]}"><svg class="icon"><use href="#${GIT_ACTS[a][1]}"/></svg></button>`).join('');
+  const orig = e.orig ? ` (from ${e.orig})` : '';
+  const row = el(`<div class="node file git-row${e.conflict ? ' conflict' : ''}" role="listitem" tabindex="-1" title="${esc(e.path + orig)}">
+    <span class="tw"></span><svg class="icon ficon"><use href="#${iconFor(name)}"/></svg>
+    <span class="nname">${esc(name)}</span>${dir ? `<span class="gdir">${esc(dir)}</span>` : ''}
+    <span class="row-acts">${btns}</span>
+    <span class="gst ${GIT_LETTER[letter] || 'm'}" title="${GIT_NAME[letter] || 'Modified'}">${letter === '?' ? 'U' : esc(letter)}</span>
+  </div>`);
+  row.dataset.path = e.path;
+  row.dataset.staged = staged ? '1' : '';
+  return row;
+}
+
+function paintDiffSel() {
+  $$('.git-row').forEach((r) => {
+    r.classList.toggle('sel', !!diffState && r.dataset.path === diffState.path && !!r.dataset.staged === diffState.staged);
   });
-  const count = $('.git-sec .sr-count');
-  if (count) count.textContent = String(changes.length);
-  refreshTreeDots();
+}
+
+function renderGitPanel() {
+  const staged = stagedOf();
+  const changes = changesOf();
+  const prevFocus = document.activeElement?.closest?.('.git-row');
+  const focusKey = prevFocus ? `${prevFocus.dataset.staged}|${prevFocus.dataset.path}` : null;
+  const fill = (id, list, isStaged) => {
+    const box = $(id);
+    box.textContent = '';
+    list.forEach((e) => box.appendChild(gitRowEl(e, isStaged)));
+  };
+  fill('#git-staged', staged, true);
+  fill('#git-changes', changes, false);
+  $('#git-staged-grp').hidden = !staged.length;
+  $('#git-changes-grp').hidden = !changes.length;
+  $('#git-staged-n').textContent = String(staged.length);
+  $('#git-changes-n').textContent = String(changes.length);
+  const empty = $('#git-empty');
+  empty.hidden = !!(staged.length || changes.length);
+  empty.textContent = gitReady() ? 'No changes' : 'Open a folder to use Git';
+  const first = $('.git-row');
+  if (first) first.tabIndex = 0;
+  if (focusKey) {
+    const again = $$('.git-row').find((r) => `${r.dataset.staged}|${r.dataset.path}` === focusKey);
+    (again || first)?.focus({ preventScroll: true });
+  }
+  paintDiffSel();
+  updateCommitBtn();
+}
+
+function setGitBusy(b) {
+  gitBusy = b;
+  $('.side-view[data-sv="git"]').classList.toggle('busy', b);
+  updateCommitBtn();
+}
+
+function commitBlocker() {
+  if (!gitReady()) return 'Open a folder to use Git';
+  if (gitBusy) return 'Working…';
+  if (!$('#git-msg').value.trim()) return 'Enter a commit message';
+  if (!stagedOf().length) return 'Nothing staged to commit';
+  return '';
+}
+function updateCommitBtn() {
+  const btn = $('#git-commit');
+  const why = commitBlocker();
+  btn.disabled = !!why;
+  btn.title = why || 'Commit staged changes (Ctrl+Enter)';
+  $('#git-stage-all').disabled = gitBusy || !changesOf().some((e) => !e.conflict);
+  $('#git-unstage-all').disabled = gitBusy;
+}
+
+// serial git write: no overlap with another file op, errors become a notice, the status is always refreshed
+async function gitOp(fn) {
+  if (!gitReady()) { showNotice('Open a folder to use Git'); return false; }
+  if (fileOpBusy) { showNotice('Another file operation is running'); return false; }
+  const root = wsRoot;
+  setGitBusy(true);
+  try {
+    const ok = await runFileOp(fn);
+    if (root === wsRoot) await refreshGit();
+    return ok;
+  } finally { setGitBusy(false); }
+}
+
+const gitAbs = (rel) => toAbs(rel);
+const stageFiles = (entries) => gitOp(() => gitCall('git_stage', { paths: entries.map((e) => gitAbs(e.path)) }));
+// a staged rename needs both sides unstaged, otherwise the old path stays staged as a deletion
+const unstageFiles = (entries) => gitOp(() => gitCall('git_unstage', {
+  paths: [...new Set(entries.flatMap((e) => (e.orig ? [gitAbs(e.path), gitAbs(e.orig)] : [gitAbs(e.path)])))],
+}));
+const stageAll = () => gitOp(() => gitCall('git_stage_all'));
+const unstageAll = () => gitOp(() => gitCall('git_unstage_all'));
+
+async function discardFile(e) {
+  const untracked = e.worktree === '?';
+  const name = e.path.slice(e.path.lastIndexOf('/') + 1);
+  const q = untracked ? `Delete untracked file ${name}? This cannot be undone.` : `Discard changes to ${name}? This cannot be undone.`;
+  if (!window.confirm(q)) return;
+  const abs = gitAbs(e.path);
+  const ok = await gitOp(() => gitCall('git_discard', { path: abs, untracked }));
+  // there is no buffer-reload path in the engine: never touch the buffer, just say so
+  if (ok && TAURI && hasTab(abs)) {
+    showNotice(window.Engine?.isDirty(abs) ? `${name} has unsaved edits; the editor was not changed` : `${name} is open in the editor; reopen it to see the discarded state`);
+  }
+}
+
+async function commitStaged() {
+  const ta = $('#git-msg');
+  const why = commitBlocker();
+  if (why) { showNotice(why); if (why === 'Enter a commit message') ta.focus(); return; }
+  const sent = ta.value;
+  let summary = '';
+  const ok = await gitOp(async () => { summary = await gitCall('git_commit', { message: sent }); });
+  if (!ok) return;
+  if (ta.value === sent) { ta.value = ''; autosizeMsg(); updateCommitBtn(); }
+  showNotice(`Committed ${summary}`);
+}
+
+function autosizeMsg() {
+  const ta = $('#git-msg');
+  ta.style.height = 'auto';
+  ta.style.height = `${Math.min(ta.scrollHeight + 2, 104)}px`;
+}
+
+/* -------------------------------------------------------- diff overlay */
+
+const diffOpen = () => !$('#diffview').hidden;
+
+function closeDiff() {
+  if (!diffState && !diffOpen()) return;
+  diffGen++;
+  diffState = null;
+  $('#diffview').hidden = true;
+  $('#dv-body').textContent = '';
+  paintDiffSel();
+}
+
+function diffMessage(text) {
+  const body = $('#dv-body');
+  body.textContent = '';
+  const m = document.createElement('div');
+  m.className = 'dv-msg';
+  m.textContent = text;
+  body.appendChild(m);
+}
+
+function diffNotice(text) {
+  const n = $('#dv-notice');
+  n.textContent = text || '';
+  n.hidden = !text;
+}
+
+// textContent only: file contents never reach innerHTML
+function renderDiff(res) {
+  const body = $('#dv-body');
+  const keep = body.scrollTop;
+  diffNotice('');
+  $('#dv-stat').textContent = '';
+  if (res.binary) { diffMessage('Binary file not shown'); return; }
+  if (res.empty) { diffMessage('No differences to show'); return; }
+  const G = window.GitDiff;
+  const { lines, total, truncated } = G.parseDiff(res.text);
+  const st = G.stat(lines);
+  $('#dv-stat').textContent = `+${st.add} −${st.del}`;
+  const frag = document.createDocumentFragment();
+  const wrap = document.createElement('div');
+  wrap.className = 'dv-lines';
+  for (const l of lines) {
+    const row = document.createElement('div');
+    row.className = `dl ${l.t}`;
+    const mk = (cls, txt) => { const s = document.createElement('span'); s.className = cls; s.textContent = txt; row.appendChild(s); };
+    mk('dn', l.oldNo ? String(l.oldNo) : '');
+    mk('dn', l.newNo ? String(l.newNo) : '');
+    mk('dg', l.t === 'add' ? '+' : l.t === 'del' ? '−' : '');
+    mk('dt', l.text);
+    wrap.appendChild(row);
+  }
+  frag.appendChild(wrap);
+  body.textContent = '';
+  body.appendChild(frag);
+  body.scrollTop = keep;
+  if (res.truncated) diffNotice('Diff truncated: only the first 512 KiB are shown');
+  else if (truncated) diffNotice(`Diff truncated: first ${lines.length.toLocaleString('en-US')} of ${total.toLocaleString('en-US')} lines shown`);
+}
+
+async function openDiff(entry, staged) {
+  if (!gitReady()) return;
+  const untracked = !staged && entry.worktree === '?';
+  const same = diffState && diffState.path === entry.path && diffState.staged === staged;
+  const gen = ++diffGen;
+  diffState = { path: entry.path, staged, untracked, text: same ? diffState.text : null, tab: state.activeTab };
+  $('#diffview').hidden = false;
+  $('#dv-path').textContent = entry.orig ? `${entry.orig} → ${entry.path}` : entry.path;
+  $('#dv-badge').textContent = staged ? 'Staged' : untracked ? 'Untracked' : 'Working tree';
+  $('#dv-open').disabled = (staged ? entry.index : entry.worktree) === 'D';
+  if (!same) { $('#dv-body').scrollTop = 0; diffMessage('Loading…'); diffNotice(''); $('#dv-stat').textContent = ''; }
+  paintDiffSel();
+  let res;
+  try { res = await gitCall('git_diff', { path: gitAbs(entry.path), staged, untracked }); }
+  catch (err) {
+    if (gen !== diffGen) return;
+    diffState.text = null;
+    diffMessage(errText(err));
+    showNotice(errText(err));
+    return;
+  }
+  if (gen !== diffGen) return;
+  const sig = `${res.binary}|${res.empty}|${res.truncated}|${res.text}`;
+  if (same && diffState.text === sig) return;     // unchanged: keep scroll and DOM
+  diffState.text = sig;
+  renderDiff(res);
+}
+
+// after a status refresh: reload the open diff, move it to the other side or close it when the file left that list
+function syncDiff() {
+  if (!diffState) return;
+  const { path, staged } = diffState;
+  const e = gitEntries.find((x) => x.path === path);
+  if (!e) { closeDiff(); return; }
+  const inStaged = !!e.index && !e.conflict;
+  const inChanges = e.conflict || !!e.worktree;
+  if (staged ? inStaged : inChanges) { openDiff(e, staged); return; }
+  if (staged ? inChanges : inStaged) { openDiff(e, !staged); return; }
+  closeDiff();
+}
+
+function gitEntryFor(abs) {
+  const rel = toRel(abs);
+  return gitEntries.find((e) => e.path === rel);
+}
+function activeFilePath() { return state.activeTab && !String(state.activeTab).startsWith('untitled:') ? state.activeTab : null; }
+
+// palette actions on the active tab's file: `ok(entry)` picks usable entries, otherwise a notice names the file
+function gitCurrentFile(ok, run, none) {
+  if (!gitReady()) { showNotice('Open a folder to use Git'); return; }
+  const abs = activeFilePath();
+  if (!abs) { showNotice('No file open'); return; }
+  const e = gitEntryFor(abs);
+  if (e && ok(e)) run(e);
+  else showNotice(`${none} ${abs.slice(abs.lastIndexOf('/') + 1)}`);
+}
+
+function wireGitPanel() {
+  const ta = $('#git-msg');
+  ta.addEventListener('input', () => { autosizeMsg(); updateCommitBtn(); });
+  ta.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) { e.preventDefault(); commitStaged(); }
+  });
+  $('#git-commit').addEventListener('click', commitStaged);
+  $('#git-stage-all').addEventListener('click', stageAll);
+  $('#git-unstage-all').addEventListener('click', unstageAll);
+  $('#git-refresh').addEventListener('click', () => refreshGit());
+  const entryOf = (row) => gitEntries.find((x) => x.path === row.dataset.path);
+  const list = $('.git-scroll');
+  list.addEventListener('click', (ev) => {
+    const row = ev.target.closest('.git-row');
+    if (!row) return;
+    const e = entryOf(row);
+    if (!e) return;
+    const btn = ev.target.closest('.row-act');
+    if (!btn) { row.focus({ preventScroll: true }); openDiff(e, !!row.dataset.staged); return; }
+    ev.stopPropagation();
+    if (gitBusy) return;
+    const act = btn.dataset.gact;
+    if (act === 'stage') stageFiles([e]);
+    else if (act === 'unstage') unstageFiles([e]);
+    else if (act === 'discard') discardFile(e);
+    else if (act === 'open') { if (TAURI) openPath(gitAbs(e.path)); else showNotice('Open File works in the desktop app'); }
+  });
+  list.addEventListener('keydown', (ev) => {
+    const row = ev.target.closest?.('.git-row');
+    if (!row) return;
+    if (ev.target.closest('.row-act')) return;
+    const rows = $$('.git-row');
+    const i = rows.indexOf(row);
+    if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+      ev.preventDefault();
+      const nx = rows[Math.max(0, Math.min(rows.length - 1, i + (ev.key === 'ArrowDown' ? 1 : -1)))];
+      rows.forEach((r) => { r.tabIndex = -1; });
+      nx.tabIndex = 0;
+      nx.focus();
+    } else if (ev.key === 'Enter') {
+      ev.preventDefault();
+      const e = entryOf(row);
+      if (e) openDiff(e, !!row.dataset.staged);
+    }
+  });
+  $('#dv-close').addEventListener('click', () => closeDiff());
+  $('#dv-open').addEventListener('click', () => {
+    if (!diffState) return;
+    const p = gitAbs(diffState.path);
+    closeDiff();
+    if (TAURI) openPath(p);
+  });
+  // Escape closes the overlay while focus is in it or in the source control list (palette / menus handle theirs first)
+  window.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || !diffOpen() || state.overlay || e.defaultPrevented) return;
+    const a = document.activeElement;
+    if (!a?.closest?.('#diffview, .git-scroll')) return;
+    e.preventDefault();
+    const inDiff = !!a.closest('#diffview');
+    closeDiff();
+    if (inDiff && state.screen === 'editor' && !state.zen) window.Engine?.focus();
+  });
+  renderGitPanel();
+}
+
+/* ---- browser mock repo (TAURI null): same panel code, in-memory state ---- */
+const MOCK_DIFF = `diff --git a/src/lib.rs b/src/lib.rs
+index 3f2a1c4..9be07d2 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -12,7 +12,9 @@ pub fn run() {
+     let app = tauri::Builder::default()
+         .manage(WorkspaceRoot(Mutex::new(None)))
+-        .manage(TermState::default())
++        .manage(TermState::default())
++        .manage(GitState::default())
+         .invoke_handler(tauri::generate_handler![
+             list_dir,
+             read_file,
+@@ -40,6 +42,8 @@ fn git_status(root: String) -> Result<Vec<GitChange>, String> {
+     let output = match Command::new("git")
+-        .args(["-C", &root, "status", "--porcelain=v1"])
++        .args(["-C", &root, "status", "--porcelain=v1", "-z"])
++        .env("LC_ALL", "C")
+         .output()
+     {
+         Ok(out) if out.status.success() => out,
+`;
+let mockEntries = [
+  { path: 'README.md', index: 'A', worktree: '', conflict: false, orig: '' },
+  { path: 'src/lib.rs', index: 'M', worktree: 'M', conflict: false, orig: '' },
+  { path: 'src/main.rs', index: '', worktree: 'M', conflict: false, orig: '' },
+  { path: 'tauri.conf.json', index: '', worktree: '?', conflict: false, orig: '' },
+];
+function mockGitCall(cmd, a) {
+  const find = (p) => mockEntries.find((e) => e.path === p);
+  const stage = (e) => { if (e && e.worktree) { e.index = e.worktree === '?' ? 'A' : e.worktree; e.worktree = ''; } };
+  const unstage = (e) => { if (e && e.index) { e.worktree = e.index === 'A' ? '?' : (e.worktree || e.index); e.index = ''; } };
+  const prune = () => { mockEntries = mockEntries.filter((e) => e.index || e.worktree); };
+  switch (cmd) {
+    case 'git_changes': return Promise.resolve(mockEntries.map((e) => ({ ...e })));
+    case 'git_diff': return Promise.resolve({ text: MOCK_DIFF, binary: false, truncated: false, empty: false });
+    case 'git_stage': a.paths.forEach((p) => stage(find(p))); break;
+    case 'git_unstage': a.paths.forEach((p) => unstage(find(p))); prune(); break;
+    case 'git_stage_all': mockEntries.forEach(stage); break;
+    case 'git_unstage_all': mockEntries.forEach(unstage); prune(); break;
+    case 'git_discard': mockEntries = mockEntries.filter((e) => e.path !== a.path || e.index); mockEntries.forEach((e) => { if (e.path === a.path) e.worktree = ''; }); break;
+    case 'git_commit': {
+      const msg = String(a.message || '').trim();
+      if (!msg) return Promise.reject('Commit message is empty');
+      if (!mockEntries.some((e) => e.index)) return Promise.reject('Nothing staged to commit');
+      mockEntries.forEach((e) => { e.index = ''; });
+      prune();
+      return Promise.resolve(`a1b2c3d ${msg.split('\n')[0]}`);
+    }
+    default: break;
+  }
+  return Promise.resolve();
 }
 
 let sessionTimer = null;
@@ -1990,10 +2403,12 @@ if (window.Engine) {
   };
 }
 
+wireGitPanel();
 window.Split?.init({
   crumbsFor, iconFor, onNotice: showNotice, onCloseRequest: closeTab, onLayout: scheduleSessionSave,
   onChange: () => {
     state.activeTab = window.Split.activeId();
+    if (diffState && diffState.tab !== state.activeTab) closeDiff();   // another tab was activated
     apply();
     restoreTreeMarks();
     scheduleSessionSave();
@@ -2011,6 +2426,7 @@ if (TAURI) {
   renderSearch();
   openMockTabs();
   apply();
+  refreshGit();                                  // in-memory mock repo
 
   // bring the mock cursor row into view once layout settles
   requestAnimationFrame(() => window.Engine?.scrollToLine(24, 'center'));

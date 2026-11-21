@@ -509,3 +509,9 @@
   --shadow-panel: 0 8px 24px #00000021, 0 1px 4px #00000014;
   --indent-guide: #00000012;
 }
+/* ---------- diff (derived from each theme's own semantic colors; evaluated per theme scope) ---------- */
+:root, [data-pv] {
+  --diff-add-bg: color-mix(in srgb, var(--git-new) 16%, transparent);
+  --diff-del-bg: color-mix(in srgb, var(--error) 16%, transparent);
+  --diff-hunk-bg: var(--accent-soft);
+}
