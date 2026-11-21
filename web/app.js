@@ -27,6 +27,9 @@ const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, 
 
 const TAURI = window.__TAURI__ ?? null;
 const invoke = TAURI ? TAURI.core.invoke.bind(TAURI.core) : null;
+let branchInfo = null;   // last git_branches result while inside a repo (null = hidden indicator)
+let branchGen = 0;       // anti-stale token for refreshBranch
+let palHideTimer = null; // pending hide of the palette after close (cleared when it reopens)
 let wsRoot = null;   // absolute workspace root (Tauri only)
 try { if (TAURI) wsRoot = localStorage.getItem('tencode-root'); } catch { /* private mode */ }
 
@@ -44,7 +47,7 @@ const state = {
   zen: false,
   panelOpen: false,
   panelTab: 'terminal',
-  overlay: null,        // null | 'commands' | 'files'
+  overlay: null,        // null | 'commands' | 'files' | 'branches' | 'branch-name'
   theme: 'dark',        // id di THEMES
   platform: 'linux',    // 'linux' | 'mac'
   fs: 13.5,
@@ -114,7 +117,7 @@ function apply() {
   const noFolder = state.screen === 'welcome';
   $('.tb-name').textContent = noFolder ? 'TenCode' : 'ten-code';
   $('.tb-sep').style.display = noFolder ? 'none' : '';
-  $('.tb-branch').style.display = noFolder ? 'none' : '';
+  paintBranch();
 
   // statusbar adapts too
   $('.sb-proj').hidden = noFolder;
@@ -1063,6 +1066,8 @@ const COMMANDS = [
   { g: 'Git', icon: 'i-minus', t: 'Git: Unstage Current File', d: 'Unstage the active file', act: 'gitUnstageFile' },
   { g: 'Git', icon: 'i-git-branch', t: 'Git: Open Diff of Current File', d: 'Read-only diff of the active file', act: 'gitOpenDiff' },
   { g: 'Git', icon: 'i-x', t: 'Git: Close Diff', d: 'Return to the editor', act: 'gitCloseDiff' },
+  { g: 'Git', icon: 'i-git-branch', t: 'Git: Checkout to...', d: 'Switch to another local branch', act: 'gitCheckout' },
+  { g: 'Git', icon: 'i-plus', t: 'Git: Create Branch...', d: 'Create a branch from HEAD and switch to it', act: 'gitCreateBranch' },
   { g: 'Git', icon: 'i-reset', t: 'Git: Refresh', d: 'Reload the change list', act: 'gitRefresh' },
   { g: 'Git', icon: 'i-git-branch', t: 'Git: Show Source Control', d: 'Open the Source Control view', act: 'showGit' },
   { g: 'Git', icon: 'i-git-branch', t: 'Pull', d: 'Fetch and merge from origin', act: 'noop' },
@@ -1155,6 +1160,12 @@ function renderPalette() {
   palResults.innerHTML = '';
   palItems = [];
 
+  if (state.overlay === 'branches') { renderBranchPicker(q); return; }
+  if (state.overlay === 'branch-name') {
+    palResults.appendChild(el('<div class="pal-empty">Enter a branch name, then press Enter</div>'));
+    palIndex = 0;
+    return;
+  }
   if (state.overlay === 'commands') {
     let list;
     if (!q) {
@@ -1247,6 +1258,8 @@ function runPal(i) {
   const row = palItems[i];
   if (!row) { closePalette(); return; }
   const item = row._item;
+  if (item.newBranch) { switchPaletteMode('branch-name'); return; }
+  if (item.branch !== undefined) { closePalette(); switchBranch(item.branch, false); return; }
   closePalette();
   if (item.full) { openPath(item.full); return; }   // real project file
   if (item.name !== undefined) { // mock file row
@@ -1293,6 +1306,8 @@ const ACTIONS = {
   }, 'No changes in'),
   gitCloseDiff: () => closeDiff(),
   gitRefresh: () => refreshGit(),
+  gitCheckout: () => openBranchPicker(),
+  gitCreateBranch: () => openBranchPicker(true),
   openSettings: () => setScreen('settings'),
   themeDark: () => setTheme('dark'),
   themeLight: () => setTheme('light'),
@@ -1361,13 +1376,32 @@ for (const [k, fn] of Object.entries(FILE_ACTIONS)) { if (k !== 'fileNew') ACTIO
 /* ------------------------------------------------------- open / close */
 
 let paletteReturn = null;   // 'terminal' when the palette was opened from the terminal
-function openPalette(mode) {
-  paletteReturn = window.TermPanel?.hasFocus() ? 'terminal' : null;
+const PAL_MODES = {
+  commands: ['Type a command…', 'Command', '#i-command'],
+  files: ['Search files by name…', 'Files', '#i-search'],
+  branches: ['Select a branch to checkout…', 'Branch', '#i-git-branch'],
+  'branch-name': ['New branch name (Enter to create)…', 'New Branch', '#i-git-branch'],
+};
+function paintPalMode(mode) {
+  const [ph, label, icon] = PAL_MODES[mode] || PAL_MODES.commands;
+  palInput.placeholder = ph;
+  palMode.textContent = label;
+  $('#pal-mode-icon use').setAttribute('href', icon);
+}
+// change the open palette's mode in place (no close/reopen)
+function switchPaletteMode(mode) {
   state.overlay = mode;
   palInput.value = '';
-  palInput.placeholder = mode === 'files' ? 'Search files by name…' : 'Type a command…';
-  palMode.textContent = mode === 'files' ? 'Files' : 'Command';
-  $('#pal-mode-icon use').setAttribute('href', mode === 'files' ? '#i-search' : '#i-command');
+  paintPalMode(mode);
+  renderPalette();
+  palInput.focus();
+}
+function openPalette(mode) {
+  paletteReturn = window.TermPanel?.hasFocus() ? 'terminal' : null;
+  clearTimeout(palHideTimer);   // a close a moment ago must not hide the palette we are opening
+  state.overlay = mode;
+  palInput.value = '';
+  paintPalMode(mode);
   palette.hidden = false;
   scrim.hidden = false;
   requestAnimationFrame(() => { palette.classList.add('open'); scrim.classList.add('open'); });
@@ -1380,7 +1414,7 @@ function closePalette() {
   state.overlay = null;
   palette.classList.remove('open');
   scrim.classList.remove('open');
-  setTimeout(() => { palette.hidden = true; scrim.hidden = true; }, 150);
+  palHideTimer = setTimeout(() => { palette.hidden = true; scrim.hidden = true; }, 150);
   palInput.blur();
   if (paletteReturn === 'terminal') { paletteReturn = null; requestAnimationFrame(() => window.TermPanel?.focus()); return; }
   if (state.screen === 'editor') window.Engine?.focus();
@@ -1564,7 +1598,8 @@ const changesOf = () => gitEntries.filter((e) => e.conflict || e.worktree);
 
 // source control pane + tree dots; runs when the view opens, on boot and after every git op
 async function refreshGit() {
-  if (!gitReady()) return;
+  if (!gitReady()) { refreshBranch(); return; }
+  refreshBranch();
   const gen = ++gitGen;
   const root = wsRoot;
   let entries;
@@ -1670,6 +1705,168 @@ async function gitOp(fn) {
   } finally { setGitBusy(false); }
 }
 
+/* ------------------------------------------------- branch indicator + picker */
+// status bar / titlebar indicator; hidden outside a repo. Ahead/behind come from refs that already exist locally.
+async function refreshBranch() {
+  if (!gitReady()) { branchInfo = null; paintBranch(); return; }
+  const gen = ++branchGen;
+  const root = wsRoot;
+  let info;
+  try { info = await gitCall('git_branches'); }
+  catch { return; }                               // keep what is shown
+  if (gen !== branchGen || root !== wsRoot) return;
+  branchInfo = info && info.inRepo ? info : null;
+  paintBranch();
+}
+function paintBranch() {
+  const b = branchInfo;
+  const btn = $('#sb-branch');
+  const tb = $('#tb-branch');
+  if (!btn || !tb) return;
+  btn.hidden = !b;
+  tb.hidden = !b || state.screen === 'welcome';
+  if (!b) return;
+  const name = b.detached ? (b.head || 'HEAD') : b.current;
+  $('#sb-bname').textContent = name;
+  $('#tb-bname').textContent = name;
+  btn.classList.toggle('detached', !!b.detached);
+  const sync = $('#sb-sync');
+  const parts = [];
+  const words = [];
+  if (b.upstream && b.ahead) { parts.push(`↑${b.ahead}`); words.push(`${b.ahead} ahead`); }
+  if (b.upstream && b.behind) { parts.push(`↓${b.behind}`); words.push(`${b.behind} behind`); }
+  sync.hidden = !parts.length;
+  sync.textContent = parts.join(' ');
+  const syncWords = words.length ? `${words.join(', ')} ${b.upstream}` : '';
+  sync.title = syncWords;
+  const what = b.detached ? `Detached HEAD at ${b.head}` : `Branch ${b.current}`;
+  btn.title = `${what}${syncWords ? ` (${syncWords})` : ''} - click to switch branch`;
+  btn.setAttribute('aria-label', `${what}${syncWords ? `, ${syncWords}` : ''}. Switch branch`);
+}
+async function openBranchPicker(create = false) {
+  if (!gitReady()) { showNotice('Open a folder to use Git'); return; }
+  await refreshBranch();
+  if (!branchInfo) { showNotice('Not a git repository'); return; }
+  openPalette(create ? 'branch-name' : 'branches');
+}
+function renderBranchPicker(q) {
+  const b = branchInfo;
+  if (!b) return;
+  const mk = (cls, html, item) => {
+    const row = el(`<div class="pal-row ${cls}" role="option">${html}</div>`);
+    row._item = item;
+    palResults.appendChild(row);
+    palItems.push(row);
+    return row;
+  };
+  mk('', '<svg class="icon pr-icon"><use href="#i-plus"/></svg><span class="pr-title">Create new branch…</span>', { newBranch: true });
+  if (b.detached) {
+    palResults.appendChild(el(`<div class="pal-row info" role="note">HEAD detached at ${esc(b.head || '')}</div>`));
+  }
+  let list = b.branches.map((n) => ({ n, hlN: esc(n), score: 0 }));
+  if (q) {
+    list = b.branches
+      .map((n) => { const m = fuzzy(q, n); return m && { n, hlN: hl(n, m.idxs), score: m.score }; })
+      .filter(Boolean)
+      .sort((x, y) => y.score - x.score);
+  }
+  let curRow = -1;
+  list.forEach(({ n, hlN }) => {
+    const cur = !b.detached && n === b.current;
+    const row = mk(`br${cur ? ' cur' : ''}`,
+      `<svg class="icon pr-icon"><use href="#i-git-branch"/></svg><span class="pr-title">${hlN}</span>${cur ? '<span class="pr-check" aria-label="current branch"><svg class="icon"><use href="#i-check"/></svg></span>' : ''}`,
+      { branch: n });
+    row.setAttribute('aria-selected', cur ? 'true' : 'false');
+    if (cur) curRow = palItems.length - 1;
+  });
+  if (!list.length) palResults.appendChild(el('<div class="pal-empty">No matching branches</div>'));
+  palIndex = !q && curRow >= 0 ? curRow : (q && list.length ? 1 : 0);
+  paintPal();
+}
+async function submitBranchName() {
+  const name = palInput.value.trim();
+  const fail = (m) => {
+    palResults.innerHTML = '';
+    palResults.appendChild(el(`<div class="pal-err" role="alert" aria-live="polite">${esc(m)}</div>`));
+    palInput.focus();
+  };
+  if (!name) { fail('Enter a branch name'); return; }
+  if (name.startsWith('-')) { fail("Branch name cannot start with '-'"); return; }
+  try { await gitCall('git_check_branch', { name }); }
+  catch (e) { if (state.overlay === 'branch-name') fail(errText(e)); return; }
+  if (state.overlay !== 'branch-name') return;
+  closePalette();
+  switchBranch(name, true);
+}
+// checkout (create=false) or create+checkout (create=true); serial with other file ops, status always refreshed
+async function switchBranch(target, create) {
+  if (!gitReady()) { showNotice('Open a folder to use Git'); return false; }
+  if (fileOpBusy) { showNotice('Another file operation is running'); return false; }
+  if (!create && branchInfo && !branchInfo.detached && target === branchInfo.current) {
+    showNotice(`Already on '${target}'`);
+    return true;
+  }
+  if (!create) {
+    const dirty = window.Engine?.dirtyIds() ?? [];
+    if (dirty.length) {
+      if (!window.confirm(`Save ${dirty.length} modified file${dirty.length > 1 ? 's' : ''} and switch to '${target}'?`)) return false;
+      try { await window.Engine.saveAll(); }
+      catch (e) { showNotice(`Could not save: ${errText(e)}. Branch not changed.`); return false; }
+    }
+  }
+  closeDiff();
+  let report = null;
+  const ok = await gitOp(async () => {
+    await gitCall(create ? 'git_create_branch' : 'git_checkout', { name: target });
+    if (!create && TAURI) report = await syncAfterCheckout();
+  });
+  if (!ok) return false;
+  if (create) { showNotice(`Created and switched to '${target}'`); return true; }
+  const bits = [`Switched to '${target}'`];
+  if (report?.reloaded) bits.push(`reloaded ${report.reloaded}`);
+  if (report?.closed.length) bits.push(`closed ${report.closed.length} missing: ${report.closed.slice(0, 3).join(', ')}${report.closed.length > 3 ? ', …' : ''}`);
+  if (report?.unsaved.length) bits.push(`${report.unsaved.length} unsaved not reloaded`);
+  if (report?.other) bits.push(`${report.other} could not be read`);
+  showNotice(bits.join(' · '));
+  return true;
+}
+// after a checkout: refresh open buffers from disk, close clean tabs whose file is gone, reload the tree
+async function syncAfterCheckout() {
+  const report = { reloaded: 0, closed: [], unsaved: [], other: 0 };
+  const root = wsRoot;
+  const ids = (window.Split?.tabIds() ?? []).filter((id) => id.startsWith('/'));
+  for (const id of new Set(ids)) {
+    if (root !== wsRoot) return report;
+    const name = id.slice(id.lastIndexOf('/') + 1);
+    let text;
+    try { text = await invoke('read_file', { path: id }); }
+    catch (e) {
+      if (/No such file|not found|os error 2/i.test(errText(e)) && !window.Engine?.isDirty(id)) {
+        window.Engine?.closeUnder(id);
+        window.Split?.closeUnder(id);
+        report.closed.push(name);
+      } else if (/No such file|not found|os error 2/i.test(errText(e))) report.unsaved.push(name);
+      else report.other++;
+      continue;
+    }
+    const r = window.Engine?.reload(id, text);
+    if (r === 'reloaded') report.reloaded++;
+    else if (r === 'dirty') report.unsaved.push(name);
+  }
+  if (report.closed.length) scheduleSessionSave();
+  if (root === wsRoot) await reloadBranch(wsRoot);
+  return report;
+}
+// window regains focus (external `git checkout` in a terminal, another tool): refresh status + indicator
+let focusRefreshTimer = null;
+function focusRefresh() {
+  clearTimeout(focusRefreshTimer);
+  focusRefreshTimer = setTimeout(() => {
+    if (TAURI && fileReady() && !fileOpBusy && !document.hidden) refreshGit();
+  }, 300);
+}
+window.addEventListener('focus', focusRefresh);
+document.addEventListener('visibilitychange', focusRefresh);
 const gitAbs = (rel) => toAbs(rel);
 const stageFiles = (entries) => gitOp(() => gitCall('git_stage', { paths: entries.map((e) => gitAbs(e.path)) }));
 // a staged rename needs both sides unstaged, otherwise the old path stays staged as a deletion
@@ -1922,6 +2119,10 @@ let mockEntries = [
   { path: 'src/main.rs', index: '', worktree: 'M', conflict: false, orig: '' },
   { path: 'tauri.conf.json', index: '', worktree: '?', conflict: false, orig: '' },
 ];
+const mockBranch = {
+  current: 'main', detached: false, head: 'a1b2c3d', upstream: 'origin/main', ahead: 2, behind: 0,
+  branches: ['main', 'feat/palette', 'fix/tree-dots'],
+};
 function mockGitCall(cmd, a) {
   const find = (p) => mockEntries.find((e) => e.path === p);
   const stage = (e) => { if (e && e.worktree) { e.index = e.worktree === '?' ? 'A' : e.worktree; e.worktree = ''; } };
@@ -1943,6 +2144,25 @@ function mockGitCall(cmd, a) {
       prune();
       return Promise.resolve(`a1b2c3d ${msg.split('\n')[0]}`);
     }
+    case 'git_branches': return Promise.resolve({ inRepo: true, ...mockBranch, branches: [...mockBranch.branches] });
+    case 'git_check_branch': {
+      const n = String(a.name || '');
+      if (!n) return Promise.reject('Enter a branch name');
+      if (/^-|\s|\.\.|[~^:?*[\\]|\.lock$|\/$|^@$|@\{/.test(n)) return Promise.reject(`'${n}' is not a valid branch name`);
+      if (mockBranch.branches.includes(n)) return Promise.reject(`Branch '${n}' already exists`);
+      return Promise.resolve();
+    }
+    case 'git_checkout':
+      if (!mockBranch.branches.includes(a.name)) return Promise.reject(`Branch '${a.name}' does not exist`);
+      mockBranch.current = a.name;
+      mockBranch.detached = false;
+      return Promise.resolve();
+    case 'git_create_branch':
+      mockBranch.branches.unshift(a.name);
+      mockBranch.current = a.name;
+      mockBranch.detached = false;
+      mockBranch.ahead = 0;
+      return Promise.resolve();
     default: break;
   }
   return Promise.resolve();
@@ -2071,7 +2291,7 @@ window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') { e.preventDefault(); closePalette(); return; }
     if (e.key === 'ArrowDown') { e.preventDefault(); movePal(1); return; }
     if (e.key === 'ArrowUp') { e.preventDefault(); movePal(-1); return; }
-    if (e.key === 'Enter') { e.preventDefault(); runPal(palIndex); return; }
+    if (e.key === 'Enter') { e.preventDefault(); if (state.overlay === 'branch-name') submitBranchName(); else runPal(palIndex); return; }
     if (mod && !e.shiftKey && key === 'p') { e.preventDefault(); closePalette(); openPalette('files'); return; }
     if (mod && e.shiftKey && key === 'p') { e.preventDefault(); closePalette(); openPalette('commands'); return; }
     return; // typing goes to the input
@@ -2349,7 +2569,7 @@ $$('.rail-btn').forEach((b) => b.addEventListener('click', (e) => {
 $$('.w-recent-row, [data-act="open-folder"]').forEach((b) =>
   b.addEventListener('click', () => openFolder()));
 $('[data-act="clone"]')?.addEventListener('click', () => {});
-$$('[data-act="git-view"]').forEach((b) => b.addEventListener('click', () => showView('git')));
+$$('[data-act="branch-pick"]').forEach((b) => b.addEventListener('click', () => openBranchPicker()));
 $$('[data-act="problems"]').forEach((b) => b.addEventListener('click', () => {
   state.panelOpen = true;
   state.panelTab = 'problems';

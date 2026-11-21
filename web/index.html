@@ -118,7 +118,7 @@
       <div class="tb-center" data-tauri-drag-region>
         <span class="tb-name">ten-code</span>
         <span class="tb-sep">·</span>
-        <span class="tb-branch"><svg class="icon"><use href="#i-git-branch"/></svg>main</span>
+        <span class="tb-branch" id="tb-branch"><svg class="icon"><use href="#i-git-branch"/></svg><span id="tb-bname">main</span></span>
       </div>
       <div class="tb-right">
         <button class="tb-hint" id="tb-palette" aria-label="Open command palette" title="Command palette">
@@ -585,7 +585,7 @@
       <div class="sb-left">
         <span class="sb-nofolder" hidden>No folder opened</span>
         <span class="sb-proj">
-          <button class="sb-item" data-act="git-view"><svg class="icon"><use href="#i-git-branch"/></svg><span>main</span></button>
+          <button class="sb-item sb-branch" id="sb-branch" data-act="branch-pick" aria-label="Switch branch" aria-haspopup="listbox" title="Switch branch"><svg class="icon"><use href="#i-git-branch"/></svg><span class="sb-bname" id="sb-bname">main</span><span class="sb-sync" id="sb-sync" hidden></span></button>
           <button class="sb-item" data-act="sync" aria-label="Synchronize"><svg class="icon"><use href="#i-sync"/></svg></button>
           <button class="sb-item" data-act="problems"><svg class="icon"><use href="#i-error"/></svg><span>0</span></button>
           <button class="sb-item" data-act="problems"><svg class="icon"><use href="#i-warning"/></svg><span>2</span></button>

@@ -155,6 +155,64 @@ pub fn clip_error(stderr: &str) -> String {
     }
 }
 
+const MAX_BRANCHES: usize = 2000;
+
+/// Cheap shape check before handing a name to git (blocks options and `@{-1}` expansion).
+pub fn valid_branch_shape(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("Enter a branch name".to_string());
+    }
+    if name.len() > 255 {
+        return Err("Branch name is too long".to_string());
+    }
+    if name.contains('\0') || name.contains('\n') || name.contains('\r') {
+        return Err("Invalid branch name".to_string());
+    }
+    if name.starts_with('-') {
+        return Err("Branch name cannot start with '-'".to_string());
+    }
+    if name.trim() != name {
+        return Err("Branch name cannot start or end with a space".to_string());
+    }
+    if name == "@" || name.contains("@{") {
+        return Err(format!("'{name}' is not a valid branch name"));
+    }
+    Ok(())
+}
+
+/// Branch names from `for-each-ref --format=%(refname)` output, order kept, capped.
+pub fn parse_for_each_ref(raw: &str) -> Vec<String> {
+    raw.lines()
+        .filter_map(|l| l.trim_end().strip_prefix("refs/heads/"))
+        .filter(|n| !n.is_empty())
+        .take(MAX_BRANCHES)
+        .map(str::to_string)
+        .collect()
+}
+
+/// Short, readable reason for a failed `git checkout`.
+pub fn summarize_checkout_error(stderr: &str, target: &str) -> String {
+    if stderr.contains("would be overwritten") {
+        let files: Vec<&str> = stderr
+            .lines()
+            .filter_map(|l| l.strip_prefix('\t'))
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        let shown: Vec<&str> = files.iter().take(5).copied().collect();
+        let mut list = shown.join(", ");
+        if files.len() > shown.len() {
+            list.push_str(&format!(", +{} more", files.len() - shown.len()));
+        }
+        let list = if list.is_empty() { String::new() } else { format!(" ({list})") };
+        return format!("Cannot switch to '{target}': local changes would be overwritten{list}. Commit or stash them first.");
+    }
+    if stderr.contains("unmerged") || stderr.contains("needs merge") {
+        return "Cannot switch: resolve merge conflicts first.".to_string();
+    }
+    clip_error(stderr)
+}
+
 pub struct GitOut {
     pub code: Option<i32>,
     pub stdout: Vec<u8>,
@@ -298,6 +356,26 @@ mod tests {
         assert_eq!(cap_text(b"a\nb\ncc".to_vec(), false), "a\nb\ncc");
         assert_eq!(clip_error("  \n"), "git failed");
         assert_eq!(clip_error(&"x".repeat(900)).len(), 500);
+    }
+
+    #[test]
+    fn branch_helpers() {
+        for bad in ["", "-x", "@", "a@{b}", "a\0b", " x", "x ", "a\nb"] {
+            assert!(valid_branch_shape(bad).is_err(), "{bad:?}");
+        }
+        assert!(valid_branch_shape("feat/x-1").is_ok());
+        assert!(valid_branch_shape(&"a".repeat(256)).is_err());
+        let l = parse_for_each_ref("refs/heads/main\nrefs/heads/feat/x\nrefs/remotes/o/y\n");
+        assert_eq!(l, vec!["main", "feat/x"]);
+        let one = "error: Your local changes to the following files would be overwritten by checkout:\n\ta.txt\nPlease commit";
+        let m = summarize_checkout_error(one, "dev");
+        assert!(m.contains("'dev'") && m.contains("(a.txt)") && m.contains("would be overwritten"));
+        let many: String = (0..7).map(|i| format!("\tf{i}\n")).collect();
+        let m = summarize_checkout_error(&format!("would be overwritten\n{many}"), "x");
+        assert!(m.contains("f4") && !m.contains("f5") && m.contains("+2 more"));
+        assert!(summarize_checkout_error("foo: needs merge", "x").contains("merge conflicts"));
+        assert_eq!(summarize_checkout_error("", "x"), "git failed");
+        assert_eq!(summarize_checkout_error("fatal: nope\n", "x"), "fatal: nope");
     }
 
     fn tmp(tag: &str) -> PathBuf {

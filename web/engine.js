@@ -232,6 +232,18 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
   let reparentGen = 0;
   let activeView = null;
 
+  // big-file guards (see INDEX_HARD / READONLY_LINES); also re-run when a buffer is reloaded from disk
+  function applySizeGuards(buf) {
+    const nl = buf.lines.length;
+    buf.readOnly = false;
+    buf.notice = null;
+    if (nl > READONLY_LINES) {
+      buf.readOnly = true;
+      buf.notice = { text: 'Read-only — file exceeds ' + READONLY_LINES.toLocaleString('en-US') + ' lines', kind: 'block' };
+    } else if (nl > INDEX_HARD) {
+      buf.notice = { text: 'Autocomplete off — file exceeds ' + INDEX_HARD.toLocaleString('en-US') + ' lines', kind: 'warn' };
+    }
+  }
   function makeBuffer(id, spec) {
     const buf = {
       id,
@@ -250,14 +262,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
       bg: 0,                      // background lexing timer
       _coal: null, _coalAt: 0,
     };
-    // big-file guards (see INDEX_HARD / READONLY_LINES)
-    const nl = buf.lines.length;
-    if (nl > READONLY_LINES) {
-      buf.readOnly = true;
-      buf.notice = { text: 'Read-only — file exceeds ' + READONLY_LINES.toLocaleString('en-US') + ' lines', kind: 'block' };
-    } else if (nl > INDEX_HARD) {
-      buf.notice = { text: 'Autocomplete off — file exceeds ' + INDEX_HARD.toLocaleString('en-US') + ' lines', kind: 'warn' };
-    }
+    applySizeGuards(buf);
     Doc.init(buf);                         // change log + max line length; also guarantees at least one line
     buf.lex = Lexer.create(Lang.def(buf.lang), buf.lines.length);   // incremental per-line tokenizer state
     buf.idx = Complete.createIndex(buf);   // autocomplete word index (freed with the buffer)
@@ -2525,6 +2530,31 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     return removed;
   }
 
+  // ids of modified buffers that live on disk (untitled ones are skipped)
+  function dirtyIds() {
+    return [...buffers.values()].filter((b) => b.dirty && b.path).map((b) => b.id);
+  }
+  // replace a CLEAN buffer's text with what is on disk (after a branch switch); never touches a dirty one.
+  // → 'reloaded' | 'same' | 'dirty' | 'missing'
+  function reload(id, text) {
+    const buf = buffers.get(id);
+    if (!buf) return 'missing';
+    if (buf.dirty) return 'dirty';
+    if (buf.lines.join('\n') === text) return 'same';
+    const wasGuard = (buf.readOnly ? 2 : 0) | (buf.notice ? 1 : 0);
+    Doc.replaceAll(buf, text.split('\n'));
+    buf.undo.length = 0; buf.redo.length = 0; buf._coal = null;
+    buf.rev++;
+    applySizeGuards(buf);
+    const guard = (buf.readOnly ? 2 : 0) | (buf.notice ? 1 : 0);
+    for (const s of buf.vs.values()) { clampSelObj(s.sel, buf.lines); s.goalCol = null; }
+    clampSelObj(buf.sel0, buf.lines);
+    for (const v of viewsShowing(buf)) {
+      v.docChanged();
+      if (guard !== wasGuard) v.refresh();
+    }
+    return 'reloaded';
+  }
   function reset() {
     buffers.clear();
     for (const v of views.values()) v.clear();
@@ -2632,7 +2662,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     // test hook: counters and model reads that do not depend on the DOM (see STATS)
     stats: STATS,
     scrollToLine(line, align) { activeView?.scrollToLine(line, align); },
-    rekey, closeUnder, saveMany, detectLang, langLabel,
+    rekey, closeUnder, saveMany, detectLang, langLabel, dirtyIds, reload,
     setPath(id, path) { return !!path && rekey(id, path); },   // untitled → real path
     dismissNotice() {},   // per-view since split editor: the bar closes itself
     // Tauri entry point — registers a real buffer. A buffer a view is showing is never replaced (returns false)

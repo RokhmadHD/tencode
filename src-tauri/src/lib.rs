@@ -109,6 +109,10 @@ pub fn run() {
             git_unstage_all,
             git_discard,
             git_commit,
+            git_branches,
+            git_check_branch,
+            git_checkout,
+            git_create_branch,
             load_session,
             save_session,
             set_root,
@@ -604,6 +608,116 @@ async fn git_commit(state: State<'_, WorkspaceRoot>, message: String) -> Result<
     git_blocking(move || git_commit_in(&root, &message)).await
 }
 
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct GitBranches {
+    in_repo: bool,
+    current: String,
+    detached: bool,
+    head: String,
+    branches: Vec<String>,
+    upstream: Option<String>,
+    ahead: u32,
+    behind: u32,
+}
+/// Local branches + HEAD state. Never errors: non-repo or missing git gives `in_repo: false`.
+/// Ahead/behind only uses refs that already exist locally (no fetch).
+fn git_branches_in(root: &Path) -> GitBranches {
+    if git_inside(root).is_err() {
+        return GitBranches::default();
+    }
+    let ro = || Opts { read_only: true, ..Opts::new() };
+    let run = |args: &[&str]| git_util::run_git(root, args, ro()).ok().filter(|o| o.ok()).map(|o| o.out_str());
+    let current = run(&["symbolic-ref", "-q", "--short", "HEAD"]).unwrap_or_default();
+    let detached = current.is_empty();
+    let head = run(&["rev-parse", "--short", "HEAD"]).unwrap_or_default();
+    let mut branches = run(&["for-each-ref", "--sort=-committerdate", "--format=%(refname)", "refs/heads"])
+        .map(|s| git_util::parse_for_each_ref(&s))
+        .unwrap_or_default();
+    // Put the active branch first (also covers an unborn branch with no commits).
+    if !detached {
+        branches.retain(|b| *b != current);
+        branches.insert(0, current.clone());
+    }
+    let mut out = GitBranches { in_repo: true, current, detached, head, branches, ..Default::default() };
+    if !out.detached {
+        if let Some(up) = run(&["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]) {
+            if let Some(counts) = run(&["rev-list", "--left-right", "--count", "HEAD...@{upstream}"]) {
+                let mut it = counts.split_whitespace().map(|n| n.parse::<u32>().ok());
+                if let (Some(Some(a)), Some(Some(b))) = (it.next(), it.next()) {
+                    out.upstream = Some(up);
+                    out.ahead = a;
+                    out.behind = b;
+                }
+            }
+        }
+    }
+    out
+}
+fn git_branch_exists(root: &Path, name: &str) -> Result<bool, String> {
+    let full = format!("refs/heads/{name}");
+    let out = git_util::run_git(root, &["show-ref", "--verify", "-q", &full], Opts { read_only: true, ..Opts::new() })?;
+    Ok(out.ok())
+}
+/// Validate a NEW branch name: shape, git's own rules, and not already taken.
+fn git_check_branch_in(root: &Path, name: &str) -> Result<(), String> {
+    git_util::valid_branch_shape(name)?;
+    git_inside(root)?;
+    let out = git_util::run_git(root, &["check-ref-format", "--branch", name], Opts { read_only: true, ..Opts::new() })?;
+    if !out.ok() || out.out_str() != name {
+        return Err(format!("'{name}' is not a valid branch name"));
+    }
+    if git_branch_exists(root, name)? {
+        return Err(format!("Branch '{name}' already exists"));
+    }
+    Ok(())
+}
+fn git_checkout_in(root: &Path, name: &str) -> Result<(), String> {
+    git_inside(root)?;
+    git_util::valid_branch_shape(name)?;
+    if !git_branch_exists(root, name)? {
+        return Err(format!("Branch '{name}' does not exist"));
+    }
+    let b = git_branches_in(root);
+    if !b.detached && b.current == name {
+        return Ok(());
+    }
+    let out = git_util::run_git(root, &["checkout", "-q", name, "--"], Opts::new())?;
+    if out.ok() {
+        Ok(())
+    } else {
+        Err(git_util::summarize_checkout_error(&out.stderr, name))
+    }
+}
+fn git_create_branch_in(root: &Path, name: &str) -> Result<(), String> {
+    git_check_branch_in(root, name)?;
+    let out = git_util::run_git(root, &["checkout", "-q", "-b", name], Opts::new())?;
+    if out.ok() {
+        Ok(())
+    } else {
+        Err(git_util::summarize_checkout_error(&out.stderr, name))
+    }
+}
+#[tauri::command]
+async fn git_branches(state: State<'_, WorkspaceRoot>) -> Result<GitBranches, String> {
+    let root = state_root(&state)?;
+    git_blocking(move || Ok(git_branches_in(&root))).await
+}
+#[tauri::command]
+async fn git_check_branch(state: State<'_, WorkspaceRoot>, name: String) -> Result<(), String> {
+    let root = state_root(&state)?;
+    git_blocking(move || git_check_branch_in(&root, &name)).await
+}
+#[tauri::command]
+async fn git_checkout(state: State<'_, WorkspaceRoot>, name: String) -> Result<(), String> {
+    let root = state_root(&state)?;
+    git_blocking(move || git_checkout_in(&root, &name)).await
+}
+#[tauri::command]
+async fn git_create_branch(state: State<'_, WorkspaceRoot>, name: String) -> Result<(), String> {
+    let root = state_root(&state)?;
+    git_blocking(move || git_create_branch_in(&root, &name)).await
+}
 fn session_path(root: &str) -> PathBuf {
     Path::new(root).join(".tencode").join("session.json")
 }
@@ -2061,6 +2175,97 @@ mod git_tests {
         git_stage_in(&sub, &[p(&sub.join("in.txt"))]).unwrap();
         assert_eq!(st(&sub), vec![t("in.txt", "A", "")]);
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Branch commands against real git; does not touch process env.
+    #[test]
+    fn git_branch_flow() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let base = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("tencode-branch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let r = base.join("repo");
+        fs::create_dir_all(&r).unwrap();
+        let id = ["-c", "user.name=T", "-c", "user.email=t@e.x", "-c", "commit.gpgsign=false"];
+        let g = |args: &[&str]| {
+            let all: Vec<&str> = id.iter().copied().chain(args.iter().copied()).collect();
+            sh_git(&r, &all)
+        };
+        // not a repo
+        let nb = git_branches_in(&r);
+        assert!(!nb.in_repo && nb.branches.is_empty());
+        assert!(git_checkout_in(&r, "main").is_err());
+        g(&["init", "-q"]);
+        g(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+        // unborn
+        let b = git_branches_in(&r);
+        assert!(b.in_repo && !b.detached && b.current == "main" && b.head.is_empty());
+        assert_eq!(b.branches, vec!["main"]);
+        fs::write(r.join("a.txt"), "one\n").unwrap();
+        g(&["add", "a.txt"]);
+        g(&["commit", "-q", "-m", "init"]);
+        let b = git_branches_in(&r);
+        assert!(!b.head.is_empty() && b.upstream.is_none());
+        // create + switch
+        git_create_branch_in(&r, "feat/x").unwrap();
+        let b = git_branches_in(&r);
+        assert_eq!(b.current, "feat/x");
+        assert!(b.branches.contains(&"main".to_string()) && b.branches[0] == "feat/x");
+        assert!(git_create_branch_in(&r, "feat/x").unwrap_err().contains("already exists"));
+        for bad in ["bad name", "a..b", "-x", "x.lock", "@", "a@{b}", "", "feat/", "~x", "a:b", "--detach"] {
+            assert!(git_create_branch_in(&r, bad).is_err(), "{bad:?}");
+            assert!(git_check_branch_in(&r, bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(git_branches_in(&r).current, "feat/x");
+        assert!(git_check_branch_in(&r, "fresh/ok").is_ok());
+        // diverge a.txt on feat/x, go back
+        fs::write(r.join("a.txt"), "two\n").unwrap();
+        g(&["commit", "-q", "-am", "two"]);
+        git_checkout_in(&r, "main").unwrap();
+        assert_eq!(fs::read_to_string(r.join("a.txt")).unwrap(), "one\n");
+        assert!(git_checkout_in(&r, "nope").unwrap_err().contains("does not exist"));
+        assert!(git_checkout_in(&r, "-x").is_err());
+        assert!(git_checkout_in(&r, "main").is_ok());
+        // conflicting local change: refused, nothing changes
+        fs::write(r.join("a.txt"), "local\n").unwrap();
+        let e = git_checkout_in(&r, "feat/x").unwrap_err();
+        assert!(e.contains("would be overwritten") && e.contains("a.txt"), "{e}");
+        assert_eq!(git_branches_in(&r).current, "main");
+        assert_eq!(fs::read_to_string(r.join("a.txt")).unwrap(), "local\n");
+        g(&["checkout", "-q", "--", "a.txt"]);
+        // non-conflicting local change travels along
+        fs::write(r.join("b.txt"), "new\n").unwrap();
+        git_checkout_in(&r, "feat/x").unwrap();
+        assert!(r.join("b.txt").exists());
+        fs::remove_file(r.join("b.txt")).unwrap();
+        // detached
+        g(&["checkout", "-q", "--detach"]);
+        let d = git_branches_in(&r);
+        assert!(d.detached && d.current.is_empty() && !d.head.is_empty() && d.upstream.is_none());
+        git_checkout_in(&r, "main").unwrap();
+        assert_eq!(git_branches_in(&r).current, "main");
+        // upstream from a local bare remote, no network
+        let bare = base.join("bare.git");
+        sh_git(&base, &["init", "-q", "--bare", &p(&bare)]);
+        g(&["remote", "add", "origin", &p(&bare)]);
+        g(&["push", "-q", "-u", "origin", "main"]);
+        let u = git_branches_in(&r);
+        assert_eq!((u.upstream.as_deref(), u.ahead, u.behind), (Some("origin/main"), 0, 0));
+        fs::write(r.join("a.txt"), "three\n").unwrap();
+        g(&["commit", "-q", "-am", "three"]);
+        let u = git_branches_in(&r);
+        assert_eq!((u.ahead, u.behind), (1, 0));
+        // subfolder workspace
+        fs::create_dir_all(r.join("sub")).unwrap();
+        let sb = git_branches_in(&r.join("sub"));
+        assert!(sb.in_repo && sb.current == "main");
+        git_create_branch_in(&r.join("sub"), "from-sub").unwrap();
+        assert_eq!(git_branches_in(&r).current, "from-sub");
         let _ = fs::remove_dir_all(&base);
     }
 }
