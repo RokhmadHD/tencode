@@ -1798,6 +1798,13 @@ async function submitBranchName() {
   closePalette();
   switchBranch(name, true);
 }
+let branchSubmitting = false;
+const submitBranchNameOnce = async () => {
+  if (branchSubmitting) return;                    // double Enter while the check is in flight
+  branchSubmitting = true;
+  try { await submitBranchName(); }
+  finally { branchSubmitting = false; }
+};
 // checkout (create=false) or create+checkout (create=true); serial with other file ops, status always refreshed
 async function switchBranch(target, create) {
   if (!gitReady()) { showNotice('Open a folder to use Git'); return false; }
@@ -1806,18 +1813,27 @@ async function switchBranch(target, create) {
     showNotice(`Already on '${target}'`);
     return true;
   }
+  let saveFirst = false;
   if (!create) {
     const dirty = window.Engine?.dirtyIds() ?? [];
     if (dirty.length) {
-      if (!window.confirm(`Save ${dirty.length} modified file${dirty.length > 1 ? 's' : ''} and switch to '${target}'?`)) return false;
-      try { await window.Engine.saveAll(); }
-      catch (e) { showNotice(`Could not save: ${errText(e)}. Branch not changed.`); return false; }
+      const n = dirty.length;
+      if (!window.confirm(`${n} modified file${n > 1 ? 's' : ''} will be saved to disk before switching to '${target}'. If the switch is refused, the file${n > 1 ? 's stay' : ' stays'} saved. Continue?`)) return false;
+      if (fileOpBusy) { showNotice('Another file operation is running'); return false; }   // a file op may have started during the confirm
+      saveFirst = true;
     }
   }
   closeDiff();
   let report = null;
+  // save + checkout + sync run inside one runFileOp (via gitOp), so no file op can interleave
   const ok = await gitOp(async () => {
-    await gitCall(create ? 'git_create_branch' : 'git_checkout', { name: target });
+    let saved = false;
+    if (saveFirst) {
+      try { await window.Engine.saveAll(); saved = true; }
+      catch (e) { throw new Error(`Could not save: ${errText(e)}. Branch not changed.`); }
+    }
+    try { await gitCall(create ? 'git_create_branch' : 'git_checkout', { name: target }); }
+    catch (e) { throw saved ? new Error(`${errText(e)} (files were already saved)`) : e; }
     if (!create && TAURI) report = await syncAfterCheckout();
   });
   if (!ok) return false;
@@ -2291,7 +2307,7 @@ window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') { e.preventDefault(); closePalette(); return; }
     if (e.key === 'ArrowDown') { e.preventDefault(); movePal(1); return; }
     if (e.key === 'ArrowUp') { e.preventDefault(); movePal(-1); return; }
-    if (e.key === 'Enter') { e.preventDefault(); if (state.overlay === 'branch-name') submitBranchName(); else runPal(palIndex); return; }
+    if (e.key === 'Enter') { e.preventDefault(); if (state.overlay === 'branch-name') submitBranchNameOnce(); else runPal(palIndex); return; }
     if (mod && !e.shiftKey && key === 'p') { e.preventDefault(); closePalette(); openPalette('files'); return; }
     if (mod && e.shiftKey && key === 'p') { e.preventDefault(); closePalette(); openPalette('commands'); return; }
     return; // typing goes to the input
