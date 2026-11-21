@@ -1,0 +1,11 @@
+:root { --accent: #3b82f6; }
+@media (min-width: 600px) {
+  .card:hover > #main[data-x="y"] {
+    margin: -4px 1.5em;
+    color: var(--accent) !important;
+    background: url(img.png);
+    width: calc(100% - 2px);
+  }
+}
+/* multi
+   line */

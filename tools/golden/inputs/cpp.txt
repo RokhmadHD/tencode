@@ -1,0 +1,4 @@
+#include <vector>
+#define X 1
+template <typename T> class A : public B { void f() noexcept; };
+/* c */ int main() { std::string s = "x"; return 0; }

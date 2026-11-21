@@ -10,7 +10,7 @@
 })(typeof self !== 'undefined' ? self : this, function (ViewSync) {
   'use strict';
 
-  // mirrors SOFT_LINES / HARD_LINES / LINE_CAP of engine.js (completetest.js asserts they match)
+  // mirrors INDEX_SOFT / INDEX_HARD / LINE_CAP of engine.js (completetest.js asserts they match)
   const LIMITS = { soft: 2000, hard: 10000, lineCap: 2000 };
   const CHUNK = 400;          // lines per scan slice, and the largest window sync scans inline
   const MAX_SCAN = 20000;     // unique words looked at per query

@@ -1,0 +1,9 @@
+use std::io;
+/* block
+   comment */ fn main() {
+    let s = "multi
+line"; let c = 'x'; let l: &'a str = r;
+    #[derive(Debug)]
+    println!("{}", 0x1F + 3.5f32);
+}
+// done

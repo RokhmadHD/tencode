@@ -336,7 +336,13 @@ function buildFile(entry) {
 }
 
 // rebuild the tree from the cached root listing (same shape as the mock DOM)
+// explorer header buttons: New File/Folder only when file ops work; Open Folder always
+function syncHeadActs() {
+  const ok = fileReady();
+  $$('.head-act[data-hact^="fileNew"]').forEach((b) => { b.hidden = !ok; });
+}
 function renderTree() {
+  syncHeadActs();
   const tree = $('.tree');
   tree.innerHTML = '';
   const entries = treeCache.get(wsRoot) || [];
@@ -893,6 +899,14 @@ if (ctxMenu) {
     setSel(path);
     FILE_ACTIONS[btn.dataset.act]?.();
   }, true);
+  $$('.head-act').forEach((b) => b.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const act = b.dataset.hact;
+    if (act === 'openFolder') { openFolder(); return; }
+    if (!fileReady() || closeInput) return;
+    FILE_ACTIONS[act]?.();
+  }));
+  syncHeadActs();
   $('.tree').addEventListener('contextmenu', (e) => {
     if (!fileReady() || e.target.closest('.tree-input')) return;   // browser mock: native menu
     e.preventDefault();
@@ -1999,5 +2013,5 @@ if (TAURI) {
   apply();
 
   // bring the mock cursor row into view once layout settles
-  requestAnimationFrame(() => $('.line[data-ln="24"]')?.scrollIntoView({ block: 'center' }));
+  requestAnimationFrame(() => window.Engine?.scrollToLine(24, 'center'));
 }

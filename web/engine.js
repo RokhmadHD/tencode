@@ -33,15 +33,38 @@
   const TAURI = window.__TAURI__ ?? null;
   const invoke = TAURI ? TAURI.core.invoke.bind(TAURI.core) : null;
 
+  const { Doc, Lexer, visibleRange, windowFor, docSize, gutterWidth, hit, revealScroll, selRects, planSplice } = RenderCore;   // render.js: every buf.lines mutation goes through Doc, tokens come from Lexer
+
   const PAIRS  = { '(': ')', '[': ']', '{': '}' };
   const CLOSER = { ')': '(', ']': '[', '}': '{' };
   const QUOTES = new Set(['"', "'", '`']);
   const IS_WORD = (c) => /[A-Za-z0-9_]/.test(c);
 
-  // big-file guard — the per-line guide gradient and bracket scanning are the
-  // expensive parts; past SOFT they are skipped, past HARD the buffer locks
-  const SOFT_LINES = 2000;
-  const HARD_LINES = 10000;
+  // big-file guards: INDEX_SOFT/INDEX_HARD are the autocomplete index limits (mirror complete.js LIMITS);
+  // past INDEX_HARD autocomplete is off (notice), past READONLY_LINES the buffer is read-only (chosen by tools bench, see TASKS.md 9)
+  const INDEX_SOFT = 2000;
+  const INDEX_HARD = 10000;
+  const READONLY_LINES = 100000;
+  const FIND_DEBOUNCE = 100, FIND_DEBOUNCE_BIG = 250;   // ms; the long one applies above INDEX_HARD lines
+  const UNDO_BUDGET = 3000000;                          // total snapshot lines kept in one undo stack
+  const PAD_TOP = 10, PAD_BOTTOM = 120;   // the old .code padding, now explicit geometry
+  const NOTICE_H = 28;                    // height of the in-flow .ed-notice bar (components.css)
+  const MAX_BRK_SCAN = 5000;              // lines scanned in each direction for the bracket match
+  // scheduler flags of a view flush (OR-ed)
+  const FL = {
+    REBIND: 1, DECOR: 2, CARET: 4, SEL: 8, FIND: 16, REVEAL: 32, CENTER: 64, METRICS: 128,
+    RESTORE: 256, RELAYOUT: 512, SCROLLTO: 1024,
+  };
+  const DECOR_ALL = FL.DECOR | FL.CARET | FL.SEL | FL.FIND;
+  // test hook (Engine.stats): counters + forced failure of the next bind() calls
+  const STATS = {
+    binds: 0, flushes: 0, flushErrors: 0, inject: 0,
+    get nodes() { return activeView ? activeView.nodeCount() : 0; },
+    verify(id) { const b = buffers.get(id ?? activeView?.buf?.id); return !!b && Doc.verify(b, true); },
+    docLines(id) { const b = buffers.get(id ?? activeView?.buf?.id); return b ? b.lines.length : 0; },
+    docText(id) { const b = buffers.get(id ?? activeView?.buf?.id); return b ? b.lines.slice() : []; },
+    seq(id) { const b = buffers.get(id ?? activeView?.buf?.id); return b ? b.doc.seq : 0; },
+  };
 
   /* ------------------------------------------------------------- samples */
   // Mock payloads — in Tauri these come from invoke('read_file') via Engine.open().
@@ -156,825 +179,8 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     },
   };
 
-  /* -------------------------------------------------------- tokenization */
-
-  const RUST_KW = new Set([
-    'as', 'async', 'await', 'break', 'const', 'continue', 'crate', 'dyn', 'else',
-    'enum', 'extern', 'false', 'fn', 'for', 'if', 'impl', 'in', 'let', 'loop',
-    'match', 'mod', 'move', 'mut', 'pub', 'ref', 'return', 'self', 'Self',
-    'static', 'struct', 'super', 'trait', 'true', 'type', 'unsafe', 'use',
-    'where', 'while',
-  ]);
-
-  // Tokenizes whole buffers so block comments / multi-line strings carry state.
-  // Returns per-line arrays of { cls, text } — punctuation is per-char so
-  // bracket matching can target single spans.
-  function tokenizeRust(lines) {
-    const out = [];
-    let inBlock = false, inStr = false;
-    const wsRun = (s, i) => { let j = i; while (j < s.length && (s[j] === ' ' || s[j] === '\t')) j++; return j; };
-    const strEnd = (s, i) => { let j = i + 1; while (j < s.length) { if (s[j] === '\\') { j += 2; continue; } if (s[j] === '"') return j; j++; } return -1; };
-
-    for (const s of lines) {
-      const toks = [];
-      const push = (cls, text) => { if (text) toks.push({ cls, text }); };
-      let i = 0;
-
-      if (inStr) {
-        const e = strEnd(s, -1);
-        if (e < 0) { push('tk-str', s); out.push(toks); continue; }
-        push('tk-str', s.slice(0, e + 1)); i = e + 1; inStr = false;
-      }
-      if (inBlock) {
-        const e = s.indexOf('*/');
-        if (e < 0) { push('tk-com', s); out.push(toks); continue; }
-        push('tk-com', s.slice(0, e + 2)); i = e + 2; inBlock = false;
-      }
-
-      while (i < s.length) {
-        const c = s[i];
-        if (c === ' ' || c === '\t') { const j = wsRun(s, i); push('', s.slice(i, j)); i = j; continue; }
-        if (c === '/' && s[i + 1] === '/') { push('tk-com', s.slice(i)); i = s.length; continue; }
-        if (c === '/' && s[i + 1] === '*') {
-          const e = s.indexOf('*/', i + 2);
-          if (e < 0) { push('tk-com', s.slice(i)); inBlock = true; i = s.length; }
-          else { push('tk-com', s.slice(i, e + 2)); i = e + 2; }
-          continue;
-        }
-        if (c === '"') {
-          const e = strEnd(s, i);
-          if (e < 0) { push('tk-str', s.slice(i)); inStr = true; i = s.length; }
-          else { push('tk-str', s.slice(i, e + 1)); i = e + 1; }
-          continue;
-        }
-        if (c === "'") {
-          const chr = /^'(\\.|[^\\'])'/.exec(s.slice(i));
-          if (chr) { push('tk-str', chr[0]); i += chr[0].length; continue; }
-          const life = /^'[A-Za-z_][A-Za-z0-9_]*/.exec(s.slice(i));
-          if (life) { push('tk-life', life[0]); i += life[0].length; continue; }
-          push('tk-p', c); i++; continue;
-        }
-        if (c === '#' && s[i + 1] === '[') {
-          const m = /^#\[([A-Za-z_][A-Za-z0-9_]*)?/.exec(s.slice(i));
-          push('tk-attr', m[0]); i += m[0].length; continue;
-        }
-        if (/[0-9]/.test(c)) {
-          const m = /^[0-9][0-9_]*(\.[0-9_]+)?([uif](8|16|32|64|128|size)?)?/.exec(s.slice(i));
-          push('tk-num', m[0]); i += m[0].length; continue;
-        }
-        if (/[A-Za-z_]/.test(c)) {
-          const m = /^[A-Za-z_][A-Za-z0-9_]*/.exec(s.slice(i));
-          const w = m[0]; i += w.length;
-          const nx = s[i] || '';
-          if (RUST_KW.has(w)) push('tk-kw', w);
-          else if (nx === '!' || nx === '(') push('tk-fn', w);
-          else if (nx === '<' && !/^[A-Z]/.test(w)) push('tk-fn', w);
-          else if (/^[A-Z]/.test(w)) push('tk-type', w);
-          else push('', w);
-          continue;
-        }
-        push('tk-p', c); i++;
-      }
-      out.push(toks);
-    }
-    return out;
-  }
-
-  function tokenizeJson(lines) {
-    return lines.map((s) => {
-      const toks = [];
-      let i = 0;
-      while (i < s.length) {
-        const c = s[i];
-        if (c === ' ' || c === '\t') { let j = i; while (j < s.length && (s[j] === ' ' || s[j] === '\t')) j++; toks.push({ cls: '', text: s.slice(i, j) }); i = j; continue; }
-        if (c === '"') {
-          let j = i + 1;
-          while (j < s.length && s[j] !== '"') { if (s[j] === '\\') j++; j++; }
-          const text = s.slice(i, Math.min(j + 1, s.length));
-          let k = j + 1; while (k < s.length && s[k] === ' ') k++;
-          toks.push({ cls: s[k] === ':' ? 'tk-type' : 'tk-str', text });
-          i = j + 1; continue;
-        }
-        if (/[0-9]/.test(c) || (c === '-' && /[0-9]/.test(s[i + 1] || ''))) {
-          const m = /^-?[0-9]+(\.[0-9]+)?/.exec(s.slice(i));
-          toks.push({ cls: 'tk-num', text: m[0] }); i += m[0].length; continue;
-        }
-        const lit = /^(true|false|null)/.exec(s.slice(i));
-        if (lit) { toks.push({ cls: 'tk-kw', text: lit[0] }); i += lit[0].length; continue; }
-        toks.push({ cls: 'tk-p', text: c }); i++;
-      }
-      return toks;
-    });
-  }
-
-  // plain — no tokens; one span per line keeps renderAll's loop simple
-  function tokenizePlain(lines) {
-    return lines.map((s) => (s ? [{ cls: '', text: s }] : []));
-  }
-
-  // TOML — stateless per line: [table] header, key = value, # comment,
-  // quoted strings, numbers/dates, bare true|false; everything else plain
-  function tokenizeToml(lines) {
-    return lines.map((s) => {
-      const toks = [];
-      const push = (cls, text) => { if (text) toks.push({ cls, text }); };
-      let i = 0;
-      const head = /^(\s*)(\[[^\]]*\]|([A-Za-z0-9_.-]+)(\s*)(=))/.exec(s);
-      if (head) {
-        push('', head[1]);
-        if (head[2][0] === '[') push('tk-type', head[2]);
-        else { push('tk-kw', head[3]); push('', head[4]); push('tk-p', '='); }
-        i = head[0].length;
-      }
-      while (i < s.length) {
-        const c = s[i];
-        if (c === ' ' || c === '\t') { let j = i; while (j < s.length && (s[j] === ' ' || s[j] === '\t')) j++; push('', s.slice(i, j)); i = j; continue; }
-        if (c === '#') { push('tk-com', s.slice(i)); break; }
-        if (c === '"' || c === "'") {
-          let j = i + 1;
-          while (j < s.length && s[j] !== c) { if (s[j] === '\\') j++; j++; }
-          push('tk-str', s.slice(i, Math.min(j + 1, s.length)));
-          i = j + 1; continue;
-        }
-        if (/[0-9]/.test(c)) {
-          // dates first so 1979-05-27 doesn't split into bare numbers; hex before decimal
-          const m = /^(?:[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[Tt ][0-9]{2}:[0-9]{2}(?::[0-9]{2})?(?:\.[0-9]+)?(?:[Zz]|[+-][0-9]{2}:[0-9]{2})?)?|0[xob][0-9a-fA-F_]+|[0-9]{2}:[0-9]{2}(?::[0-9]{2})?|[0-9][0-9_]*(?:\.[0-9_]+)*(?:[eE][+-]?[0-9]+)?)/.exec(s.slice(i));
-          push('tk-num', m[0]); i += m[0].length; continue;
-        }
-        const lit = /^(true|false)\b/.exec(s.slice(i));
-        if (lit) { push('tk-kw', lit[0]); i += lit[0].length; continue; }
-        if (/[A-Za-z_]/.test(c)) {
-          const m = /^[A-Za-z0-9_.-]+/.exec(s.slice(i));
-          push('', m[0]); i += m[0].length; continue;
-        }
-        push('tk-p', c); i++;
-      }
-      return toks;
-    });
-  }
-
-  // inline pass: `code` spans and [text](url) links on the remaining text
-  function mdInline(s, toks) {
-    const push = (cls, text) => { if (text) toks.push({ cls, text }); };
-    const re = /`([^`]+)`|\[([^\]]*)\]\(([^)]*)\)/g;
-    let last = 0, m;
-    while ((m = re.exec(s))) {
-      push('', s.slice(last, m.index));
-      if (m[1] !== undefined) push('tk-str', m[0]);
-      else { push('', `[${m[2]}](`); push('tk-life', m[3]); push('', ')'); }
-      last = m.index + m[0].length;
-    }
-    push('', s.slice(last));
-  }
-
-  // Markdown — line-level rules; only the fence flag carries across lines
-  function tokenizeMarkdown(lines) {
-    const out = [];
-    let inFence = false;
-    for (const s of lines) {
-      const toks = [];
-      const push = (cls, text) => { if (text) toks.push({ cls, text }); };
-      if (inFence) {
-        push('tk-str', s);
-        if (/^\s*(```|~~~)/.test(s)) inFence = false;
-        out.push(toks); continue;
-      }
-      if (/^\s*(```|~~~)/.test(s)) { inFence = true; push('tk-str', s); out.push(toks); continue; }
-      if (/^#{1,6} /.test(s)) { push('tk-kw', s); out.push(toks); continue; }
-      if (/^>/.test(s)) { push('tk-com', s); out.push(toks); continue; }
-      const li = /^(\s*)([-*+] |\d+\. )/.exec(s);
-      if (li) { push('', li[1]); push('tk-p', li[2]); mdInline(s.slice(li[0].length), toks); out.push(toks); continue; }
-      mdInline(s, toks);
-      out.push(toks);
-    }
-    return out;
-  }
-
-  /* ===== extra languages (BEGIN) =====
-     Hand-written, single pass per line; multi-line state carries in `st`
-     (same idea as inBlock/inStr in tokenizeRust). Lines > LINE_CAP chars:
-     first LINE_CAP are tokenized, the rest is emitted as one plain token. */
-  const LINE_CAP = 2000;
-  const mkTok = (scan, init) => (lines) => {
-    const st = init(), out = [];
-    for (const s of lines) {
-      const toks = [];
-      const push = (cls, text) => { if (text) toks.push({ cls, text }); };
-      if (s.length > LINE_CAP) { scan(s.slice(0, LINE_CAP), st, push); push('', s.slice(LINE_CAP)); }
-      else scan(s, st, push);
-      out.push(toks);
-    }
-    return out;
-  };
-  const setOf = (s) => new Set(s.split(' '));
-  const R_ID = /[A-Za-z_$][\w$]*/y;
-  const R_NUM = /0[xX][0-9a-fA-F_]+[nlLuU]*|0[bB][01_]+[nlLuU]*|0[oO][0-7_]+n?|(?:\d[\d_]*\.?[\d_]*|\.\d[\d_]*)(?:[eE][+-]?\d+)?[nfFdDlLuUjJ]*/y;
-  const mt = (re, s, i) => { re.lastIndex = i; return re.exec(s); };
-  const isDigit = (c) => c >= '0' && c <= '9';
-  const wsEnd = (s, i) => { let j = i; while (j < s.length && (s[j] === ' ' || s[j] === '\t')) j++; return j; };
-  const nextCh = (s, i) => s[wsEnd(s, i)] || '';
-  // index of closing quote q (backslash escapes), or -1
-  const qEnd = (s, i, q) => { for (let j = i + 1; j < s.length; j++) { if (s[j] === '\\') j++; else if (s[j] === q) return j; } return -1; };
-  const isUp = (w) => w[0] >= 'A' && w[0] <= 'Z';
-
-  /* --- C-like family: js ts go c cpp java --- */
-  const JS_KW = setOf('async await break case catch class const continue debugger default delete do else export extends false finally for from function if import in instanceof let new null of return static super switch this throw true try typeof undefined var void while with yield get set');
-  const TS_KW = setOf([...JS_KW].join(' ') + ' abstract as declare enum implements interface is keyof namespace override private protected public readonly satisfies type unique infer module');
-  const TS_TYPES = setOf('string number boolean any void never unknown object symbol bigint');
-  const GO_KW = setOf('break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var true false nil iota');
-  const GO_TYPES = setOf('string int int8 int16 int32 int64 uint uint8 uint16 uint32 uint64 uintptr byte rune float32 float64 complex64 complex128 bool error any');
-  const C_KW = setOf('auto break case const continue default do else enum extern for goto if inline register restrict return sizeof static struct switch typedef union volatile while true false NULL nullptr');
-  const C_TYPES = setOf('int char short long float double void signed unsigned size_t ssize_t bool uint8_t uint16_t uint32_t uint64_t int8_t int16_t int32_t int64_t FILE');
-  const CPP_KW = setOf([...C_KW].join(' ') + ' alignas alignof and catch class concept constexpr consteval constinit decltype delete explicit export friend mutable namespace new noexcept not operator or override private protected public requires static_assert template this throw try typename using virtual final');
-  const CPP_TYPES = setOf([...C_TYPES].join(' ') + ' string wchar_t auto');
-  const JAVA_KW = setOf('abstract assert break case catch class continue default do else enum extends final finally for if implements import instanceof interface native new package private protected public return static strictfp super switch synchronized this throw throws transient try volatile while true false null var record sealed permits yield');
-  const JAVA_TYPES = setOf('int long short byte float double boolean char void String Object');
-  const REGEX_KW = setOf('return typeof case in of delete void throw yield await instanceof do else');
-  const TYPE_AFTER = setOf('class interface enum extends implements new struct namespace type');
-
-  function mkCLike(cfg) {
-    // template text: returns the new index; st.tpl stays true when unterminated
-    const tplBody = (s, i, st, push) => {
-      const n = s.length;
-      for (let j = i; j < n; j++) {
-        const ch = s[j];
-        if (ch === '\\') { j++; continue; }
-        if (ch === '`') { push('tk-str', s.slice(i, j + 1)); st.tpl = false; return j + 1; }
-        if (ch === '$' && s[j + 1] === '{') {
-          push('tk-str', s.slice(i, j)); push('tk-p', '${');
-          st.stack.push(0); st.tpl = false; return j + 2;
-        }
-      }
-      push('tk-str', s.slice(i)); return n;
-    };
-    return function scan(s, st, push) {
-      const n = s.length;
-      let i = 0;
-      if (st.blk) {
-        const e = s.indexOf('*/');
-        if (e < 0) { push('tk-com', s); return; }
-        push('tk-com', s.slice(0, e + 2)); i = e + 2; st.blk = false;
-      } else if (st.raw) {
-        const e = s.indexOf(st.raw);
-        if (e < 0) { push('tk-str', s); return; }
-        push('tk-str', s.slice(0, e + st.raw.length)); i = e + st.raw.length; st.raw = null;
-      } else if (st.tpl) i = tplBody(s, 0, st, push);
-      const lead = i === 0 ? wsEnd(s, 0) : -1;
-      let prev = '', pw = '';
-      while (i < n) {
-        const c = s[i];
-        if (c === ' ' || c === '\t') { const j = wsEnd(s, i); push('', s.slice(i, j)); i = j; continue; }
-        if (c === '/') {
-          if (s[i + 1] === '/') { push('tk-com', s.slice(i)); return; }
-          if (s[i + 1] === '*') {
-            const e = s.indexOf('*/', i + 2);
-            if (e < 0) { push('tk-com', s.slice(i)); st.blk = true; return; }
-            push('tk-com', s.slice(i, e + 2)); i = e + 2; continue;
-          }
-          if (cfg.regex && (prev === '' || '(,=:[!&|?{};+-*%<>~^'.includes(prev) || (prev === 'k' && REGEX_KW.has(pw)))) {
-            let j = i + 1, cls = false;
-            for (; j < n; j++) {
-              const ch = s[j];
-              if (ch === '\\') j++;
-              else if (ch === '[') cls = true;
-              else if (ch === ']') cls = false;
-              else if (ch === '/' && !cls) break;
-            }
-            if (j < n) {
-              j++; while (j < n && /[a-z]/.test(s[j])) j++;
-              push('tk-str', s.slice(i, j)); i = j; prev = 'n'; continue;
-            }
-          }
-        }
-        if (c === '#' && cfg.pp && i === lead) {
-          const m = mt(/#[ \t]*\w*/y, s, i);
-          push('tk-attr', m[0]); i += m[0].length;
-          const inc = mt(/[ \t]*<[^>\n]*>/y, s, i);
-          if (inc && /include/.test(m[0])) { push('', inc[0].slice(0, inc[0].indexOf('<'))); push('tk-str', inc[0].slice(inc[0].indexOf('<'))); i += inc[0].length; }
-          continue;
-        }
-        if (c === '"' || c === "'") {
-          if (cfg.tb && c === '"' && s.startsWith('"""', i)) {
-            const e = s.indexOf('"""', i + 3);
-            if (e < 0) { push('tk-str', s.slice(i)); st.raw = '"""'; return; }
-            push('tk-str', s.slice(i, e + 3)); i = e + 3; prev = 'n'; continue;
-          }
-          const e = qEnd(s, i, c);
-          if (e < 0) { push('tk-str', s.slice(i)); return; }
-          push('tk-str', s.slice(i, e + 1)); i = e + 1; prev = 'n'; continue;
-        }
-        if (c === '`') {
-          if (cfg.tpl) { push('tk-str', '`'); st.tpl = true; i = tplBody(s, i + 1, st, push); prev = 'n'; continue; }
-          if (cfg.rawTick) {
-            const e = s.indexOf('`', i + 1);
-            if (e < 0) { push('tk-str', s.slice(i)); st.raw = '`'; return; }
-            push('tk-str', s.slice(i, e + 1)); i = e + 1; prev = 'n'; continue;
-          }
-        }
-        if (cfg.tpl && st.stack.length) {
-          if (c === '{') { st.stack[st.stack.length - 1]++; push('tk-p', c); i++; prev = c; continue; }
-          if (c === '}') {
-            const top = st.stack.length - 1;
-            if (st.stack[top] === 0) { st.stack.pop(); push('tk-p', c); st.tpl = true; i = tplBody(s, i + 1, st, push); prev = 'n'; continue; }
-            st.stack[top]--; push('tk-p', c); i++; prev = c; continue;
-          }
-        }
-        if (c === '@' && cfg.at) {
-          const m = mt(/@[A-Za-z_$][\w$.]*/y, s, i);
-          if (m) { push('tk-attr', m[0]); i += m[0].length; prev = 'n'; continue; }
-        }
-        if (isDigit(c) || (c === '.' && isDigit(s[i + 1] || ''))) {
-          const m = mt(R_NUM, s, i);
-          push('tk-num', m[0]); i += m[0].length; prev = 'n'; continue;
-        }
-        const m = mt(R_ID, s, i);
-        if (m) {
-          const w = m[0]; i += w.length;
-          const nx = nextCh(s, i);
-          const member = prev === '.';
-          if (!member && cfg.kw.has(w)) { push('tk-kw', w); prev = 'k'; }
-          else if (!member && cfg.fnKw && pw === cfg.fnKw) { push('tk-fn', w); prev = 'w'; }
-          else if (!member && TYPE_AFTER.has(pw) && cfg.kw.has(pw)) { push('tk-type', w); prev = 'w'; }
-          else if (nx === '(') { push('tk-fn', w); prev = 'w'; }
-          else if (cfg.types.has(w)) { push('tk-type', w); prev = 'w'; }
-          else if (isUp(w) && !(w.length > 1 && /^[A-Z0-9_]+$/.test(w))) { push('tk-type', w); prev = 'w'; }
-          else { push('', w); prev = 'w'; }
-          pw = w; continue;
-        }
-        push('tk-p', c); i++; prev = c;
-      }
-    };
-  }
-  const cInit = () => ({ blk: false, raw: null, tpl: false, stack: [] });
-  const scanJs = mkCLike({ kw: JS_KW, types: new Set(), fnKw: 'function', tpl: true, regex: true });
-  const scanTs = mkCLike({ kw: TS_KW, types: TS_TYPES, fnKw: 'function', tpl: true, regex: true, at: true });
-  const scanGo = mkCLike({ kw: GO_KW, types: GO_TYPES, fnKw: 'func', rawTick: true });
-  const scanC = mkCLike({ kw: C_KW, types: C_TYPES, fnKw: '', pp: true });
-  const scanCpp = mkCLike({ kw: CPP_KW, types: CPP_TYPES, fnKw: '', pp: true });
-  const scanJava = mkCLike({ kw: JAVA_KW, types: JAVA_TYPES, fnKw: '', at: true, tb: true });
-
-  /* --- Python --- */
-  const PY_KW = setOf('and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield True False None');
-  const PY_TY = setOf('int str float list dict set tuple bool bytes object frozenset complex bytearray Exception');
-  function pyStr(push, text, f) {
-    if (!f) { push('tk-str', text); return; }
-    const re = /\{\{|\{[^{}\n]*\}/g;
-    let last = 0, m;
-    while ((m = re.exec(text))) {
-      if (m[0] === '{{') continue;
-      push('tk-str', text.slice(last, m.index)); push('tk-p', '{');
-      push('', m[0].slice(1, -1)); push('tk-p', '}');
-      last = re.lastIndex;
-    }
-    push('tk-str', text.slice(last));
-  }
-  const pyEnd = (s, from, t) => { for (let j = from; j < s.length; j++) { if (s[j] === '\\') j++; else if (s.startsWith(t, j)) return j; } return -1; };
-  function scanPy(s, st, push) {
-    const n = s.length;
-    let i = 0;
-    if (st.tq) {
-      const e = pyEnd(s, 0, st.tq);
-      if (e < 0) { pyStr(push, s, st.f); return; }
-      pyStr(push, s.slice(0, e + 3), st.f); i = e + 3; st.tq = null;
-    }
-    const lead = i === 0 ? wsEnd(s, 0) : -1;
-    let prev = '', pw = '';
-    while (i < n) {
-      const c = s[i];
-      if (c === ' ' || c === '\t') { const j = wsEnd(s, i); push('', s.slice(i, j)); i = j; continue; }
-      if (c === '#') { push('tk-com', s.slice(i)); return; }
-      if (c === '@' && i === lead) {
-        const m = mt(/@[\w.]+/y, s, i);
-        if (m) { push('tk-attr', m[0]); i += m[0].length; continue; }
-      }
-      const pm = (c === '"' || c === "'") ? null : (/[rRbBuUfF]/.test(c) ? mt(/[rRbBuUfF]{1,2}(?=["'])/y, s, i) : null);
-      if (c === '"' || c === "'" || pm) {
-        const pre = pm ? pm[0] : '';
-        const q = i + pre.length, qc = s[q], f = /[fF]/.test(pre);
-        if (s.startsWith(qc + qc + qc, q)) {
-          const t = qc + qc + qc;
-          const e = pyEnd(s, q + 3, t);
-          if (e < 0) { pyStr(push, s.slice(i), f); st.tq = t; st.f = f; return; }
-          pyStr(push, s.slice(i, e + 3), f); i = e + 3;
-        } else {
-          const e = qEnd(s, q, qc);
-          if (e < 0) { pyStr(push, s.slice(i), f); return; }
-          pyStr(push, s.slice(i, e + 1), f); i = e + 1;
-        }
-        prev = 'n'; continue;
-      }
-      if (isDigit(c) || (c === '.' && isDigit(s[i + 1] || ''))) {
-        const m = mt(R_NUM, s, i); push('tk-num', m[0]); i += m[0].length; prev = 'n'; continue;
-      }
-      const m = mt(R_ID, s, i);
-      if (m) {
-        const w = m[0]; i += w.length;
-        const nx = nextCh(s, i), member = prev === '.';
-        if (!member && PY_KW.has(w)) push('tk-kw', w);
-        else if (pw === 'def') push('tk-fn', w);
-        else if (pw === 'class') push('tk-type', w);
-        else if (w === 'self' || w === 'cls') push('tk-life', w);
-        else if (nx === '(') push('tk-fn', w);
-        else if (!member && PY_TY.has(w)) push('tk-type', w);
-        else if (isUp(w) && !(w.length > 1 && /^[A-Z0-9_]+$/.test(w))) push('tk-type', w);
-        else push('', w);
-        prev = 'w'; pw = w; continue;
-      }
-      push('tk-p', c); i++; prev = c;
-    }
-  }
-
-  /* --- CSS --- */
-  const R_CSSID = /-*[A-Za-z_][\w-]*/y;
-  const R_CSSNUM = /[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?(?:%|[A-Za-z]+)?/y;
-  function scanCss(s, st, push) {
-    const n = s.length;
-    let i = 0;
-    if (st.blk) {
-      const e = s.indexOf('*/');
-      if (e < 0) { push('tk-com', s); return; }
-      push('tk-com', s.slice(0, e + 2)); i = e + 2; st.blk = false;
-    }
-    while (i < n) {
-      const c = s[i];
-      if (c === ' ' || c === '\t') { const j = wsEnd(s, i); push('', s.slice(i, j)); i = j; continue; }
-      if (c === '/' && s[i + 1] === '*') {
-        const e = s.indexOf('*/', i + 2);
-        if (e < 0) { push('tk-com', s.slice(i)); st.blk = true; return; }
-        push('tk-com', s.slice(i, e + 2)); i = e + 2; continue;
-      }
-      if (c === '"' || c === "'") {
-        const e = qEnd(s, i, c);
-        if (e < 0) { push('tk-str', s.slice(i)); return; }
-        push('tk-str', s.slice(i, e + 1)); i = e + 1; continue;
-      }
-      if (c === '{') { st.stack.push(st.nest ? 'n' : 'd'); st.nest = false; st.val = false; st.paren = 0; push('tk-p', c); i++; continue; }
-      if (c === '}') { st.stack.pop(); st.val = false; st.paren = 0; push('tk-p', c); i++; continue; }
-      if (c === ';') { st.val = false; st.nest = false; push('tk-p', c); i++; continue; }
-      if (c === '@') {
-        const m = mt(/@[\w-]+/y, s, i);
-        if (m) { st.nest = /^@(media|supports|layer|container|document|scope|starting-style)$/.test(m[0]); push('tk-attr', m[0]); i += m[0].length; continue; }
-      }
-      const decl = st.stack.length > 0 && st.stack[st.stack.length - 1] === 'd';
-      if (decl) {
-        if (c === ':' && !st.val && st.paren === 0) { st.val = true; push('tk-p', c); i++; continue; }
-        if (c === '#') {
-          const m = mt(/#[0-9a-fA-F]+/y, s, i);
-          if (m) { push('tk-num', m[0]); i += m[0].length; continue; }
-        }
-        if (isDigit(c) || ((c === '.' || c === '-' || c === '+') && (isDigit(s[i + 1] || '') || (s[i + 1] === '.' && isDigit(s[i + 2] || ''))))) {
-          const m = mt(R_CSSNUM, s, i);
-          if (m) { push('tk-num', m[0]); i += m[0].length; continue; }
-        }
-        if (c === '!') {
-          const m = mt(/!\s*important/y, s, i);
-          if (m) { push('tk-kw', m[0]); i += m[0].length; continue; }
-        }
-        const m = mt(R_CSSID, s, i);
-        if (m) {
-          const w = m[0]; i += w.length;
-          const nx = nextCh(s, i);
-          if (!st.val) push(nx === ':' ? (w.startsWith('--') ? 'tk-life' : 'tk-type') : '', w);
-          else if (w.startsWith('--')) push('tk-life', w);
-          else if (w === 'url' && s[i] === '(' && s[i + 1] !== '"' && s[i + 1] !== "'") {
-            push('tk-fn', w); push('tk-p', '(');
-            const e = s.indexOf(')', i + 1);
-            const stop = e < 0 ? n : e;
-            push('tk-str', s.slice(i + 1, stop)); i = stop;
-          } else push(nx === '(' ? 'tk-fn' : '', w);
-          continue;
-        }
-        if (c === '(') st.paren++; else if (c === ')' && st.paren > 0) st.paren--;
-        push('tk-p', c); i++; continue;
-      }
-      // selector / at-rule prelude
-      if ((c === '.' || c === '#') && s[i + 1] !== undefined) {
-        const m = mt(/-*[A-Za-z_][\w-]*/y, s, i + 1);
-        if (m) { push(c === '.' ? 'tk-type' : 'tk-fn', c + m[0]); i += 1 + m[0].length; continue; }
-      }
-      if (c === ':') {
-        const m = mt(/::?-*[A-Za-z_][\w-]*/y, s, i);
-        if (m) { push('tk-life', m[0]); i += m[0].length; continue; }
-      }
-      if (c === '[') {
-        const e = s.indexOf(']', i);
-        const stop = e < 0 ? n : e + 1;
-        push('tk-attr', s.slice(i, stop)); i = stop; continue;
-      }
-      if (isDigit(c) || (c === '.' && isDigit(s[i + 1] || ''))) {
-        const m = mt(R_CSSNUM, s, i); push('tk-num', m[0]); i += m[0].length; continue;
-      }
-      const m = mt(R_CSSID, s, i);
-      if (m) { push(m[0].startsWith('--') ? 'tk-life' : 'tk-kw', m[0]); i += m[0].length; continue; }
-      push('tk-p', c); i++;
-    }
-  }
-  const cssInit = () => ({ blk: false, stack: [], nest: false, val: false, paren: 0 });
-
-  /* --- HTML (+ embedded <script>/<style>, best effort) --- */
-  const jsScanFn = scanJs;
-  function scanHtml(s, st, push) {
-    const n = s.length;
-    let i = 0;
-    while (i < n) {
-      if (st.com) {
-        const e = s.indexOf('-->', i);
-        if (e < 0) { push('tk-com', s.slice(i)); return; }
-        push('tk-com', s.slice(i, e + 3)); i = e + 3; st.com = false; continue;
-      }
-      if (st.q) {
-        const e = s.indexOf(st.q, i);
-        if (e < 0) { push('tk-str', s.slice(i)); return; }
-        push('tk-str', s.slice(i, e + 1)); i = e + 1; st.q = null; continue;
-      }
-      if (st.inTag) {
-        const c = s[i];
-        if (c === ' ' || c === '\t') { const j = wsEnd(s, i); push('', s.slice(i, j)); i = j; continue; }
-        if (c === '>') {
-          push('tk-p', c); i++; st.inTag = false;
-          if (!st.closing && !st.selfc && (st.name === 'script' || st.name === 'style')) st.raw = st.name;
-          continue;
-        }
-        if (c === '/' && s[i + 1] === '>') { push('tk-p', '/>'); i += 2; st.inTag = false; continue; }
-        if (c === '"' || c === "'") {
-          const e = s.indexOf(c, i + 1);
-          if (e < 0) { push('tk-str', s.slice(i)); st.q = c; return; }
-          push('tk-str', s.slice(i, e + 1)); i = e + 1; continue;
-        }
-        if (c === '=') { push('tk-p', c); i++; continue; }
-        const m = mt(/[^\s=>\/"']+/y, s, i);
-        if (m) { push('tk-type', m[0]); i += m[0].length; } else { push('tk-p', c); i++; }
-        continue;
-      }
-      if (st.raw) {
-        const e = s.toLowerCase().indexOf('</' + st.raw, i);
-        const stop = e < 0 ? n : e;
-        if (stop > i) {
-          const seg = s.slice(i, stop);
-          if (st.raw === 'script') jsScanFn(seg, st.js, push); else scanCss(seg, st.css, push);
-        }
-        if (e < 0) return;
-        i = e; st.raw = null; continue;
-      }
-      const lt = s.indexOf('<', i);
-      if (lt < 0) { push('', s.slice(i)); return; }
-      if (lt > i) push('', s.slice(i, lt));
-      i = lt;
-      if (s.startsWith('<!--', i)) { push('tk-com', '<!--'); st.com = true; i += 4; continue; }
-      if (s[i + 1] === '!') {
-        const e = s.indexOf('>', i);
-        const stop = e < 0 ? n : e + 1;
-        push('tk-kw', s.slice(i, stop)); i = stop; continue;
-      }
-      const m = mt(/<(\/?)([A-Za-z][\w:-]*)/y, s, i);
-      if (m) {
-        push('tk-p', '<' + m[1]); push('tk-kw', m[2]);
-        st.name = m[2].toLowerCase(); st.closing = !!m[1]; st.selfc = false; st.inTag = true;
-        i += m[0].length; continue;
-      }
-      push('tk-p', '<'); i++;
-    }
-  }
-  const htmlInit = () => ({ com: false, q: null, inTag: false, closing: false, selfc: false, name: '', raw: null, js: cInit(), css: cssInit() });
-
-  /* --- Shell / Dockerfile / Makefile (+ .env) --- */
-  const SH_KW = setOf('if then else elif fi for while until do done case esac in function select time export local declare readonly return exit break continue source alias unset set shift trap eval exec');
-  const SH_CMD_KW = setOf('if then else elif do while until time export local declare readonly');
-  const DOCKER_KW = setOf('FROM RUN CMD LABEL EXPOSE ENV ADD COPY ENTRYPOINT VOLUME USER WORKDIR ARG ONBUILD STOPSIGNAL HEALTHCHECK SHELL MAINTAINER AS');
-  const MAKE_KW = /^(ifeq|ifneq|ifdef|ifndef|else|endif|include|-include|sinclude|define|endef|export|unexport|override|vpath)\b/;
-  const R_SHVAR = /\$(?:\{[^}]*\}|[A-Za-z_]\w*|[0-9@#?$!*-])/y;
-  const R_MKVAR = /\$(?:\([^)]*\)|\{[^}]*\}|[@<^?*%+]|[A-Za-z])/y;
-  function mkShell(mode) {
-    const R_VAR = mode === 'make' ? R_MKVAR : R_SHVAR;
-    // string body from `from`; `start` = where the emitted piece begins
-    const shStr = (s, start, from, q, st, push) => {
-      const n = s.length;
-      let j = from, st0 = start;
-      while (j < n) {
-        const ch = s[j];
-        if (q === '"' && ch === '\\') { j += 2; continue; }
-        if (ch === q) { push('tk-str', s.slice(st0, j + 1)); st.q = null; return j + 1; }
-        if (q === '"' && ch === '$') {
-          const m = mt(R_VAR, s, j);
-          if (m) { push('tk-str', s.slice(st0, j)); push('tk-life', m[0]); j += m[0].length; st0 = j; continue; }
-        }
-        j++;
-      }
-      push('tk-str', s.slice(st0)); st.q = q; return n;
-    };
-    return function scan(s, st, push) {
-      const n = s.length;
-      let i = 0, cmd = true, lead = true;
-      if (st.hd !== null) {
-        push('tk-str', s);
-        if ((st.hdTab ? s.replace(/^\t+/, '') : s) === st.hd) st.hd = null;
-        return;
-      }
-      if (st.q) { i = shStr(s, 0, 0, st.q, st, push); lead = false; }
-      else if (mode === 'make' && s[0] !== '\t') {
-        const kw = MAKE_KW.exec(s);
-        if (kw) { push('tk-kw', kw[0]); i = kw[0].length; cmd = false; }
-        else {
-          const as = mt(/([A-Za-z_][\w.]*)([ \t]*)([:?+]?=)/y, s, 0);
-          if (as) { push('tk-type', as[1]); push('', as[2]); push('tk-p', as[3]); i = as[0].length; cmd = false; }
-          else {
-            const tg = mt(/([\w.\/%$()-]+(?:[ \t]+[\w.\/%$()-]+)*)([ \t]*):(?!=)/y, s, 0);
-            if (tg) { push('tk-type', tg[1]); push('', tg[2]); push('tk-p', ':'); i = tg[0].length; cmd = false; }
-          }
-        }
-      }
-      while (i < n) {
-        const c = s[i];
-        if (c === ' ' || c === '\t') { const j = wsEnd(s, i); push('', s.slice(i, j)); i = j; continue; }
-        if (c === '#' && (i === 0 || s[i - 1] === ' ' || s[i - 1] === '\t')) { push('tk-com', s.slice(i)); return; }
-        if (c === '"' || c === "'") { i = shStr(s, i, i + 1, c, st, push); lead = false; cmd = false; continue; }
-        if (c === '$') {
-          const m = mt(R_VAR, s, i);
-          if (m) { push('tk-life', m[0]); i += m[0].length; lead = false; cmd = false; continue; }
-          if (mode !== 'make' && s[i + 1] === '(') { push('tk-p', '$('); i += 2; cmd = true; lead = false; continue; }
-        }
-        if (c === '<' && s[i + 1] === '<' && s[i + 2] !== '<' && mode === 'sh') {
-          const m = mt(/<<(-?)[ \t]*(["']?)([A-Za-z_]\w*)\2/y, s, i);
-          if (m) { push('tk-p', m[0]); st.hd = m[3]; st.hdTab = !!m[1]; i += m[0].length; lead = false; continue; }
-        }
-        if ('|&;(){}[]<>='.includes(c) || c === '`') {
-          push('tk-p', c); i++; lead = false;
-          if ('|&;({`'.includes(c)) cmd = true;
-          continue;
-        }
-        if (c === '\\') { push('', s.slice(i, i + 2)); i += 2; continue; }
-        if (c === '-' && (i === 0 || s[i - 1] === ' ' || s[i - 1] === '\t') && /[-A-Za-z0-9]/.test(s[i + 1] || '')) {
-          const m = mt(/--?[A-Za-z0-9][\w-]*/y, s, i);
-          if (m) { push('tk-attr', m[0]); i += m[0].length; lead = false; continue; }
-        }
-        const m = mt(/[^\s"'$`|&;()<>#=\\{}[\]]+/y, s, i);
-        if (m) {
-          const w = m[0]; const e = i + w.length;
-          i = e;
-          if (s[e] === '=' && cmd && /^[A-Za-z_]\w*$/.test(w)) { push('tk-type', w); push('tk-p', '='); i++; lead = false; continue; }
-          if (mode === 'docker' && lead && DOCKER_KW.has(w.toUpperCase()) && w === w.toUpperCase()) {
-            push('tk-kw', w); cmd = w === 'RUN' || w === 'CMD' || w === 'ENTRYPOINT'; lead = false; continue;
-          }
-          lead = false;
-          if (mode !== 'make' && SH_KW.has(w) && (mode !== 'docker' || cmd)) { push('tk-kw', w); cmd = SH_CMD_KW.has(w); continue; }
-          if (mode === 'docker' && w === 'AS') { push('tk-kw', w); cmd = false; continue; }
-          if (/^[0-9]+$/.test(w)) { push('tk-num', w); cmd = false; continue; }
-          if (cmd) { push('tk-fn', w); cmd = false; continue; }
-          push('', w); continue;
-        }
-        push('', c); i++; lead = false;
-      }
-    };
-  }
-  const shInit = () => ({ q: null, hd: null, hdTab: false });
-
-  /* --- YAML --- */
-  const R_YNUM = /^[-+]?(?:\d[\d_]*\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$|^0x[0-9a-fA-F]+$/;
-  const Y_KW = setOf('true false null yes no on off ~ True False Null TRUE FALSE NULL Yes No');
-  function scanYaml(s, st, push) {
-    const n = s.length;
-    const ind = wsEnd(s, 0);
-    if (st.bs >= 0) {
-      if (ind === n || ind > st.bs) { push('tk-str', s); return; }
-      st.bs = -1;
-    }
-    if (ind === n) { push('', s); return; }
-    let i = ind, base = ind;
-    push('', s.slice(0, ind));
-    if (s[i] === '#') { push('tk-com', s.slice(i)); return; }
-    if ((s.startsWith('---', i) || s.startsWith('...', i)) && (n - i === 3 || s[i + 3] === ' ')) { push('tk-p', s.slice(i, i + 3)); i += 3; }
-    while (s[i] === '-' && (i + 1 === n || s[i + 1] === ' ')) {
-      push('tk-p', '-'); i++;
-      const j = wsEnd(s, i); push('', s.slice(i, j)); i = j; base = i;
-    }
-    // key: quoted or plain up to ': ' (comment-aware)
-    if (i < n && !'[{&*!|>#%@`'.includes(s[i])) {
-      let colon = -1;
-      if (s[i] === '"' || s[i] === "'") {
-        const e = qEnd(s, i, s[i]);
-        if (e > 0) { const k = wsEnd(s, e + 1); if (s[k] === ':' && (k + 1 === n || s[k + 1] === ' ')) colon = k; }
-      } else {
-        for (let j = i; j < n; j++) {
-          const ch = s[j];
-          if (ch === ':' && (j + 1 === n || s[j + 1] === ' ' || s[j + 1] === '\t')) { colon = j; break; }
-          if (ch === '#' && (s[j - 1] === ' ' || s[j - 1] === '\t')) break;
-        }
-      }
-      if (colon > 0) {
-        const key = s.slice(i, colon), t = key.trimEnd();
-        push('tk-type', t); push('', key.slice(t.length)); push('tk-p', ':');
-        i = colon + 1;
-      }
-    }
-    let first = true;
-    while (i < n) {
-      const c = s[i];
-      if (c === ' ' || c === '\t') { const j = wsEnd(s, i); push('', s.slice(i, j)); i = j; continue; }
-      if (c === '#' && (i === 0 || s[i - 1] === ' ' || s[i - 1] === '\t')) { push('tk-com', s.slice(i)); return; }
-      if (c === '"') {
-        const e = qEnd(s, i, c);
-        if (e < 0) { push('tk-str', s.slice(i)); return; }
-        push('tk-str', s.slice(i, e + 1)); i = e + 1; first = false; continue;
-      }
-      if (c === "'") {
-        let j = i + 1;
-        for (; j < n; j++) { if (s[j] === "'") { if (s[j + 1] === "'") j++; else break; } }
-        push('tk-str', s.slice(i, Math.min(j + 1, n))); i = j + 1; first = false; continue;
-      }
-      if ('[]{},'.includes(c)) { push('tk-p', c); i++; first = false; continue; }
-      if (c === '&' || c === '*' || c === '!') {
-        const m = mt(/[&*!][^\s,\[\]{}]*/y, s, i);
-        push('tk-attr', m[0]); i += m[0].length; first = false; continue;
-      }
-      if (first && (c === '|' || c === '>')) {
-        const m = mt(/[|>][+-]?\d?(?=\s|$)/y, s, i);
-        if (m) { push('tk-p', m[0]); i += m[0].length; st.bs = base; first = false; continue; }
-      }
-      const m = mt(/[^\s,\[\]{}]+/y, s, i);
-      const w = m[0]; i += w.length; first = false;
-      if (w.length > 1 && w[w.length - 1] === ':') { push('tk-type', w.slice(0, -1)); push('tk-p', ':'); }
-      else if (R_YNUM.test(w)) push('tk-num', w);
-      else if (Y_KW.has(w)) push('tk-kw', w);
-      else push('', w);
-    }
-  }
-
-  /* --- SQL --- */
-  const SQL_KW = setOf('SELECT FROM WHERE AND OR NOT NULL IS IN LIKE BETWEEN EXISTS INSERT INTO VALUES UPDATE SET DELETE CREATE ALTER DROP TABLE VIEW INDEX DATABASE SCHEMA JOIN INNER LEFT RIGHT FULL OUTER CROSS ON USING AS GROUP BY ORDER HAVING LIMIT OFFSET UNION ALL DISTINCT CASE WHEN THEN ELSE END ASC DESC PRIMARY KEY FOREIGN REFERENCES UNIQUE DEFAULT CHECK CONSTRAINT ADD COLUMN TRUE FALSE BEGIN COMMIT ROLLBACK TRANSACTION WITH RECURSIVE RETURNING TRIGGER PROCEDURE FUNCTION IF REPLACE TRUNCATE GRANT REVOKE EXPLAIN OVER PARTITION CASCADE RESTRICT AUTOINCREMENT AUTO_INCREMENT ENGINE TEMPORARY TEMP PRAGMA');
-  const SQL_TY = setOf('INT INTEGER BIGINT SMALLINT TINYINT SERIAL BIGSERIAL DECIMAL NUMERIC FLOAT REAL DOUBLE BOOLEAN BOOL CHAR VARCHAR TEXT BLOB DATE TIME TIMESTAMP TIMESTAMPTZ DATETIME JSON JSONB UUID BYTEA');
-  function scanSql(s, st, push) {
-    const n = s.length;
-    let i = 0;
-    if (st.blk) {
-      const e = s.indexOf('*/');
-      if (e < 0) { push('tk-com', s); return; }
-      push('tk-com', s.slice(0, e + 2)); i = e + 2; st.blk = false;
-    } else if (st.q) {
-      let j = 0;
-      for (; j < n; j++) { if (s[j] === "'") { if (s[j + 1] === "'") j++; else break; } }
-      if (j >= n) { push('tk-str', s); return; }
-      push('tk-str', s.slice(0, j + 1)); i = j + 1; st.q = false;
-    }
-    while (i < n) {
-      const c = s[i];
-      if (c === ' ' || c === '\t') { const j = wsEnd(s, i); push('', s.slice(i, j)); i = j; continue; }
-      if (c === '-' && s[i + 1] === '-') { push('tk-com', s.slice(i)); return; }
-      if (c === '/' && s[i + 1] === '*') {
-        const e = s.indexOf('*/', i + 2);
-        if (e < 0) { push('tk-com', s.slice(i)); st.blk = true; return; }
-        push('tk-com', s.slice(i, e + 2)); i = e + 2; continue;
-      }
-      if (c === "'") {
-        let j = i + 1;
-        for (; j < n; j++) { if (s[j] === "'") { if (s[j + 1] === "'") j++; else break; } }
-        if (j >= n) { push('tk-str', s.slice(i)); st.q = true; return; }
-        push('tk-str', s.slice(i, j + 1)); i = j + 1; continue;
-      }
-      if (c === '"' || c === '`') {
-        const e = s.indexOf(c, i + 1);
-        const stop = e < 0 ? n : e + 1;
-        push('tk-type', s.slice(i, stop)); i = stop; continue;
-      }
-      if (isDigit(c)) { const m = mt(R_NUM, s, i); push('tk-num', m[0]); i += m[0].length; continue; }
-      const m = mt(R_ID, s, i);
-      if (m) {
-        const w = m[0]; i += w.length;
-        const u = w.toUpperCase();
-        if (SQL_KW.has(u)) push('tk-kw', w);
-        else if (SQL_TY.has(u)) push('tk-type', w);
-        else if (nextCh(s, i) === '(') push('tk-fn', w);
-        else push('', w);
-        continue;
-      }
-      push('tk-p', c); i++;
-    }
-  }
-
-  /* --- ignore files: '#' comments only --- */
-  function scanIgnore(s, st, push) {
-    const k = wsEnd(s, 0);
-    if (s[k] === '#') { push('', s.slice(0, k)); push('tk-com', s.slice(k)); }
-    else if (s[0] === '!') { push('tk-kw', '!'); push('', s.slice(1)); }
-    else push('', s);
-  }
-
-  const EXTRA_TOK = {
-    javascript: mkTok(scanJs, cInit),
-    typescript: mkTok(scanTs, cInit),
-    python: mkTok(scanPy, () => ({ tq: null, f: false })),
-    html: mkTok(scanHtml, htmlInit),
-    css: mkTok(scanCss, cssInit),
-    shell: mkTok(mkShell('sh'), shInit),
-    dockerfile: mkTok(mkShell('docker'), shInit),
-    makefile: mkTok(mkShell('make'), shInit),
-    yaml: mkTok(scanYaml, () => ({ bs: -1 })),
-    go: mkTok(scanGo, cInit),
-    c: mkTok(scanC, cInit),
-    cpp: mkTok(scanCpp, cInit),
-    java: mkTok(scanJava, cInit),
-    sql: mkTok(scanSql, () => ({ blk: false, q: false })),
-    gitignore: mkTok(scanIgnore, () => ({})),
-  };
+  /* ------------------------------------------------------ language data */
+  // scanners live in lang.js (window.Lang); this is the metadata the editor needs per language
   // id → [status-bar label, indent unit, comment tokens]
   const LANG_META = {
     rust: ['Rust', 4], json: ['JSON', 2], toml: ['TOML', 4], markdown: ['Markdown', 4], plain: ['Plain Text', 4],
@@ -1000,24 +206,9 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     'cargo.lock': 'toml', '.env': 'shell', '.bashrc': 'shell', '.zshrc': 'shell',
     '.profile': 'shell', '.bash_profile': 'shell', '.zprofile': 'shell',
   };
-  /* ===== extra languages (END) ===== */
-  // language registry — unknown langs fall back to plain
-  const TOKENIZERS = {
-    rust: tokenizeRust,
-    json: tokenizeJson,
-    toml: tokenizeToml,
-    markdown: tokenizeMarkdown,
-    plain: tokenizePlain,
-    ...EXTRA_TOK,
-  };
   // line-comment syntax per language: [open] or [open, close]; absent = toggle is a no-op
   const COMMENTS = { rust: ['//'], toml: ['#'], markdown: ['<!--', '-->'], ...EXTRA_COMMENTS };
-  const tokenize = (lang, lines) => (TOKENIZERS[lang] || tokenizePlain)(lines);
-  // keyword lists shared with the tokenizers (the same Sets) for autocomplete; languages without a list get none
-  Complete.setKeywords({
-    rust: RUST_KW, javascript: JS_KW, typescript: TS_KW, go: GO_KW, c: C_KW, cpp: CPP_KW, java: JAVA_KW,
-    python: PY_KW, shell: SH_KW, dockerfile: DOCKER_KW, sql: SQL_KW, yaml: Y_KW,
-  });
+  Complete.setKeywords(Lang.KW);   // keyword lists shared with the scanners (the same Sets)
 
   // file extension → language, so Save As can re-target highlighting
   const EXT_LANG = { rs: 'rust', json: 'json', toml: 'toml', md: 'markdown', markdown: 'markdown', ...EXTRA_EXT };
@@ -1053,21 +244,22 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
         : { ax: 0, ay: 0, hx: 0, hy: 0 },   // initial caret for views that open it fresh
       undo: [], redo: [],
       dirty: !!spec.dirty,
-      toks: [],
-      rev: 0, toksRev: -1,        // content revision / revision toks were computed for
-      vs: new Map(),              // viewId → { sel, goalCol, scrollTop, scrollLeft, noticeOff }
+      rev: 0,                     // content revision
+      vs: new Map(),              // viewId → { sel, goalCol, scrollTop, scrollLeft, noticeOff, seen, mapped }
       shown: 0,                   // views whose current buffer is this one
-      shadow: null, sigs: null, sigsRev: -1,   // only alive while shown > 1 (mirror sync)
+      bg: 0,                      // background lexing timer
       _coal: null, _coalAt: 0,
     };
-    // big-file guard (see SOFT_LINES / HARD_LINES)
-    if (buf.lines.length > HARD_LINES) {
-      buf.laggy = buf.readOnly = true;
-      buf.notice = { text: 'Read-only — file exceeds 10,000 lines', kind: 'block' };
-    } else if (buf.lines.length > SOFT_LINES) {
-      buf.laggy = true;
-      buf.notice = { text: 'Large file — indent guides disabled for performance', kind: 'warn' };
+    // big-file guards (see INDEX_HARD / READONLY_LINES)
+    const nl = buf.lines.length;
+    if (nl > READONLY_LINES) {
+      buf.readOnly = true;
+      buf.notice = { text: 'Read-only — file exceeds ' + READONLY_LINES.toLocaleString('en-US') + ' lines', kind: 'block' };
+    } else if (nl > INDEX_HARD) {
+      buf.notice = { text: 'Autocomplete off — file exceeds ' + INDEX_HARD.toLocaleString('en-US') + ' lines', kind: 'warn' };
     }
+    Doc.init(buf);                         // change log + max line length; also guarantees at least one line
+    buf.lex = Lexer.create(Lang.def(buf.lang), buf.lines.length);   // incremental per-line tokenizer state
     buf.idx = Complete.createIndex(buf);   // autocomplete word index (freed with the buffer)
     return buf;
   }
@@ -1088,86 +280,42 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
       s = {
         sel: { ...(src ? src.sel : buf.sel0) }, goalCol: null,
         scrollTop: src ? src.scrollTop : null, scrollLeft: src ? src.scrollLeft : null, noticeOff: false,
+        seen: -1,                                       // last Doc seq this view rendered (forces a rebind)
+        mapped: src ? src.mapped : buf.doc.seq,         // last Doc seq its selection was remapped through
       };
       buf.vs.set(vid, s);
+    }
+    if (s.mapped !== buf.doc.seq) {   // edits made through other views while this one showed another buffer
+      const recs = Doc.since(buf, s.mapped);
+      if (recs && recs.length) { s.sel = ViewSync.mapSelRecs(s.sel, recs, buf.lines); s.goalCol = null; }
+      s.mapped = buf.doc.seq;
     }
     clampSelObj(s.sel, buf.lines);
     return s;
   }
 
-  // one rendered line (shared by renderAll and the mirror patch)
-  function buildLine(buf, y, prevLevel) {
-    const line = document.createElement('div');
-    line.className = 'line';
-    line.dataset.ln = y + 1;
-
-    const ln = document.createElement('span');
-    ln.className = 'ln';
-    ln.textContent = y + 1;
-
-    const lc = document.createElement('span');
-    lc.className = 'lc';
-    const ws = (buf.lines[y].match(/^[ \t]*/) || [''])[0].length;
-    const lvl = buf.lines[y].trim() ? Math.floor(ws / buf.unit) : prevLevel;
-    if (!buf.laggy) lc.classList.add('ind' + Math.min(lvl, 5));   // the per-line gradient is the cost
-
-    let x = 0;
-    for (const t of buf.toks[y]) {
-      const sp = document.createElement('span');
-      if (t.cls) sp.className = t.cls;
-      sp.textContent = t.text;
-      sp.dataset.x = x;
-      lc.appendChild(sp);
-      x += t.text.length;
-    }
-
-    line.append(ln, lc);
-    return { el: line, lvl };
-  }
-
-  // indent level the line before `y` leaves for blank lines
+  // indent level the line before `y` leaves for blank lines (bounded look-up)
   function levelBefore(buf, y) {
-    for (let i = y - 1; i >= 0; i--) {
+    for (let i = y - 1, k = 0; i >= 0 && k < 1000; i--, k++) {
       const l = buf.lines[i];
       if (l.trim()) return Math.floor((l.match(/^[ \t]*/) || [''])[0].length / buf.unit);
     }
     return 0;
   }
 
-  // per-line signatures of what is rendered (computed once per revision, only for shared buffers)
-  function ensureSigs(buf) {
-    if (buf.sigs && buf.sigsRev === buf.rev && buf.sigs.length === buf.lines.length) return buf.sigs;
-    const out = new Array(buf.lines.length);
-    let prev = 0;
-    for (let y = 0; y < buf.lines.length; y++) {
-      const line = buf.lines[y];
-      const ws = (line.match(/^[ \t]*/) || [''])[0].length;
-      const lvl = line.trim() ? Math.floor(ws / buf.unit) : prev;
-      prev = lvl;
-      out[y] = ViewSync.lineSig(line, buf.toks[y], lvl, buf.laggy);
-    }
-    buf.sigs = out;
-    buf.sigsRev = buf.rev;
-    return out;
+  // background lexing of one buffer: 5 ms slices, only while a view shows it; `want` = every view's window
+  function bgSchedule(buf) {
+    if (buf.bg || !buf.shown || buf.lex.resume >= buf.lines.length) return;
+    buf.bg = setTimeout(() => bgRun(buf), 0);
   }
-
-  // an edit in `origin` changed a shared buffer: remap the other views' selections, repaint them once per frame
-  let syncRaf = 0, syncTimer = 0;
-  function flushSync() {
-    syncRaf = 0; syncTimer = 0;
-    for (const v of views.values()) v.flushSync();
-  }
-  function syncOthers(buf, origin) {
-    if (!buf.shadow) buf.shadow = buf.lines.slice();
-    const ch = ViewSync.diffRange(buf.shadow, buf.lines);
-    buf.shadow = buf.lines.slice();
-    for (const v of views.values()) {
-      if (v === origin || v.buf !== buf) continue;
-      if (ch) v.remap(ch);
-      v.markStale();
-    }
-    if (buf.laggy) { clearTimeout(syncTimer); syncTimer = setTimeout(flushSync, 120); }
-    else if (!syncRaf) syncRaf = requestAnimationFrame(flushSync);
+  function bgRun(buf) {
+    buf.bg = 0;
+    if (!buf.shown || !Doc.verify(buf)) return;
+    const vs = viewsShowing(buf).filter((v) => v.visible);
+    const want = vs.map((v) => v.winRange());
+    const r = Lexer.advance(buf.lex, buf.lines, { budgetMs: 5, now: () => performance.now(), want });
+    if (r.changed) for (const v of vs) v.lexChanged(r.changed);
+    bgSchedule(buf);
   }
 
   /* ======================================================== autocomplete ==
@@ -1345,8 +493,8 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
 
   // class of the character at index c of line y ('' = plain code or unknown; the tokens must cover the whole line)
   function clsAt(buf, y, c) {
-    const toks = buf.toks[y];
-    if (!toks || buf.toksRev !== buf.rev) return '';
+    if (y > buf.lex.resume) return '';   // tokens not exact yet
+    const toks = Lexer.line(buf.lex, buf.lines, y);
     let pos = 0, hit = '';
     for (let i = 0; i < toks.length; i++) {
       const len = toks[i].text.length;
@@ -1380,15 +528,16 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
 
     let active = null;           // buffer shown in this view
     let st = null;               // this view's state for `active`
-    let lineEls = [];
-    let sigs = null;             // signatures of the rendered lines (shared buffers only)
-    let stale = false;
     let view = null;
 
   /* ----------------------------------------------------------------- dom */
 
   const codeEl = document.createElement('div');
   codeEl.className = 'code';
+  const vp = document.createElement('div');          // the window of rendered lines (absolute, in flow inside)
+  vp.className = 'vp';
+  const brkLayer = document.createElement('div');
+  brkLayer.className = 'brk-layer';
   const selLayer = document.createElement('div');
   selLayer.className = 'sel-layer';
   const caretEl = document.createElement('div');
@@ -1405,53 +554,326 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
   ta.setAttribute('autocomplete', 'off');
   ta.setAttribute('spellcheck', 'false');
 
+  // stacking (components.css): .vp 0, find 1, bracket 1, selection 2, caret 3
+  codeEl.append(vp, findLayer, brkLayer, selLayer, caretEl);
   surface.append(noticeEl, codeEl, ta, probe);
   host.appendChild(surface);
 
   /* ------------------------------------------------------------- metrics */
 
-  let cw = 8, lh = 22, fs = 13.5, contentX = 44, padTop = 10;
+  // cache of everything geometry needs; written by the scroll listener, the ResizeObserver, measure() and flush
+  // (never read from the DOM on the keystroke path). lh is an integer so that y * lh is exact.
+  const M = {
+    visible: false, dirty: true, sTop: 0, sLeft: 0, vw: 0, vh: 0, codeTop: 0,
+    lh: 22, cw: 8, fs: 13.5, gw: 44, padTop: PAD_TOP,
+  };
+  const last = { n: -1, gw: -1, w: -1, h: -1, vpTop: -1, caretH: -1 };   // last written sizes
 
+  // font metrics: layout reads, only from show(), relayout() and the flush read phase
   function measure() {
     probe.textContent = '0'.repeat(64);
     const r = probe.getBoundingClientRect();
-    if (r.width > 0) cw = r.width / 64;
-    if (r.height > 0) lh = r.height;
-    fs = parseFloat(getComputedStyle(codeEl).fontSize) || 13.5;
-    const lnEl = codeEl.querySelector('.ln');
-    if (lnEl) contentX = lnEl.offsetWidth;
-    padTop = parseFloat(getComputedStyle(codeEl).paddingTop) || 10;
+    const f = parseFloat(getComputedStyle(codeEl).fontSize);
+    let ok = true;
+    if (r.width > 0) M.cw = r.width / 64; else ok = false;
+    if (f > 0) M.fs = f; else ok = false;
+    M.lh = Math.max(1, Math.round(M.fs * 1.65));
+    M.dirty = !ok;   // hidden / font not ready: measure again in the next visible flush
+    codeEl.style.setProperty('--lh', M.lh + 'px');
   }
 
-  /* -------------------------------------------------------------- render */
+  /* ------------------------------------------------------ window of lines */
 
-  function renderAll() {
+  let nodes = [];              // nodes[i] shows line first + i
+  let first = 0;
+  const pool = [];             // recycled line nodes
+  let curEl = null;            // node carrying .cur
+  let lexDirty = [];           // lexer `changed` ranges to patch in the next flush
+  let scrollReq = null;        // pending Engine.scrollToLine target
+
+  function mkNode() {
+    const el = document.createElement('div');
+    el.className = 'line';
+    const ln = document.createElement('span');
+    ln.className = 'ln';
+    const t = document.createTextNode('');
+    ln.appendChild(t);
+    const lc = document.createElement('span');
+    lc.className = 'lc ind0';
+    el.append(ln, lc);
+    el._ln = t; el._lc = lc; el._y = -1; el._tk = null; el._lvl = 0;
+    return el;
+  }
+  const takeNode = () => pool.pop() || mkNode();
+  function giveNode(el) {
+    el.remove();
+    if (el === curEl) { el.classList.remove('cur'); curEl = null; }
+    el._y = -1; el._tk = null;
+    if (pool.length < 600) pool.push(el);
+  }
+
+  function setLvl(el, lvl) {
+    el._lvl = lvl;
+    el._lc.className = 'lc ind' + Math.min(lvl, 5);
+  }
+  function levelAt(buf, y) {
+    const l = buf.lines[y];
+    if (l.trim()) return Math.floor((l.match(/^[ \t]*/) || [''])[0].length / buf.unit);
+    const p = nodes[y - 1 - first];
+    return p && p._y === y - 1 ? p._lvl : levelBefore(buf, y);
+  }
+  // tokens → spans, reusing the child spans (only changed class/text is written)
+  function reconcile(lc, toks) {
+    const ch = lc.children;
+    let i = 0;
+    for (; i < toks.length; i++) {
+      let sp = ch[i];
+      if (!sp) { sp = document.createElement('span'); lc.appendChild(sp); }
+      const c = toks[i].cls || '';
+      if (sp.className !== c) sp.className = c;
+      if (sp.textContent !== toks[i].text) sp.textContent = toks[i].text;
+    }
+    while (lc.children.length > i) lc.lastChild.remove();
+  }
+  // show line y in node el (cheap when nothing differs)
+  function bind(el, y) {
+    if (STATS.inject > 0) { STATS.inject--; throw new Error('injected bind failure'); }
+    STATS.binds++;
     const buf = active;
-    if (buf.toksRev !== buf.rev) { buf.toks = tokenize(buf.lang, buf.lines); buf.toksRev = buf.rev; }
-    lineEls = [];
+    if (el._y !== y) { el._y = y; el._ln.nodeValue = y + 1; el.dataset.ln = y + 1; }
+    const toks = Lexer.line(buf.lex, buf.lines, y);
+    if (el._tk !== toks) { el._tk = toks; reconcile(el._lc, toks); }
+    const lvl = levelAt(buf, y);
+    if (el._lvl !== lvl) setLvl(el, lvl);
+  }
 
-    const frag = document.createDocumentFragment();
-    frag.appendChild(findLayer);
-    frag.appendChild(selLayer);
+  // make the node list cover [nf, nf + nl): drop nodes at the ends into the pool, take for the other end
+  function setWindow(nf, nl) {
+    const cnt = nodes.length;
+    const plan = planSplice(first, cnt, nf, nl);
+    const fresh = (k) => { const a = []; for (let i = 0; i < k; i++) a.push(takeNode()); return a; };
+    if (cnt && plan.dropHead === cnt && plan.addHead === 0) {   // no overlap: keep the nodes, rebind in place
+      if (nl < cnt) for (const el of nodes.splice(nl)) giveNode(el);
+      else if (nl > cnt) { const a = fresh(nl - cnt); vp.append(...a); nodes.push(...a); }
+    } else {
+      if (plan.dropHead) for (const el of nodes.splice(0, plan.dropHead)) giveNode(el);
+      if (plan.dropTail) for (const el of nodes.splice(nodes.length - plan.dropTail, plan.dropTail)) giveNode(el);
+      if (plan.addHead) {
+        const a = fresh(plan.addHead);
+        vp.insertBefore(frag(a), vp.firstChild);
+        nodes.unshift(...a);
+      }
+      if (plan.addTail) { const a = fresh(plan.addTail); vp.append(...a); nodes.push(...a); }
+    }
+    first = nf;
+    const top = M.padTop + first * M.lh;
+    if (last.vpTop !== top) { vp.style.top = top + 'px'; last.vpTop = top; }
+  }
+  function frag(list) {
+    const f = document.createDocumentFragment();
+    for (const el of list) f.appendChild(el);
+    return f;
+  }
+  // a record with a line-count change fully inside the window: swap its nodes (the lines below keep theirs and are
+  // only renumbered by the bind pass). false = not applicable, caller rebinds the window
+  function applySplice(r) {
+    const len = nodes.length, delta = r.added - r.removed;
+    if (r.start + r.removed <= first) { first += delta; return true; }   // above: the window follows its lines
+    if (r.start >= first + len) return true;                              // below: untouched
+    if (Math.max(r.added, r.removed) > 200 || r.start < first || r.start + r.removed > first + len) return false;
+    const i = r.start - first;
+    for (const el of nodes.splice(i, r.removed)) giveNode(el);
+    const a = [];
+    for (let k = 0; k < r.added; k++) a.push(takeNode());
+    const ref = nodes[i] || null;
+    nodes.splice(i, 0, ...a);
+    vp.insertBefore(frag(a), ref);
+    return true;
+  }
+  function dropWindow() {
+    for (const el of nodes) giveNode(el);
+    nodes = [];
+    first = 0;
+    last.vpTop = -1;
+    curEl = null;
+    clearFind(); clearBrk(); clearSel();
+  }
 
-    let prevLevel = 0;
-    for (let y = 0; y < buf.lines.length; y++) {
-      const b = buildLine(buf, y, prevLevel);
-      prevLevel = b.lvl;
-      frag.appendChild(b.el);
-      lineEls.push(b.el);
+  /* ----------------------------------------------------------- scheduling */
+
+  let flags = 0, raf = 0, errs = 0, errLogged = false, dead = false;
+
+  function schedule(fl) {
+    flags |= fl;
+    if (raf || dead || !M.visible) return;   // hidden views keep their flags; the ResizeObserver wakes them
+    raf = requestAnimationFrame(() => { raf = 0; runFlush(); });
+  }
+  function flushNow() {
+    if (raf) { cancelAnimationFrame(raf); raf = 0; }
+    runFlush();
+  }
+  function flushPending() { if (raf) flushNow(); }   // callers about to read geometry (autocomplete placement)
+
+  function runFlush() {
+    const f = flags;
+    flags = 0;
+    STATS.flushes++;
+    try {
+      flushBody(f);
+      errs = 0;
+    } catch (err) {
+      STATS.flushErrors++;
+      errs++;
+      if (!errLogged) { errLogged = true; console.error('flush', err); }
+      flags |= f | FL.REBIND | DECOR_ALL | FL.METRICS;
+      if (errs >= 2) dropWindow();   // failed twice in a row: stop retrying until the next user-visible event
+      else schedule(0);
+    }
+  }
+
+  const inRanges = (rs, y) => { for (let i = 0; i < rs.length; i++) if (y >= rs[i][0] && y < rs[i][1]) return true; return false; };
+
+  function flushBody(f) {
+    const buf = active;
+    if (!buf || !st) return;
+    if (!M.visible) { flags |= f | FL.REBIND; return; }
+    const lx = buf.lex;
+    let scrollWrite = false;
+
+    // 1. read phase (layout reads only when something asked for them)
+    if (f & FL.RESTORE) {
+      M.sTop = Number.isFinite(st.scrollTop) ? st.scrollTop : 0;
+      M.sLeft = Number.isFinite(st.scrollLeft) ? st.scrollLeft : 0;
+      scrollWrite = true;
+    }
+    if (M.dirty || (f & FL.RELAYOUT)) {
+      const oldLh = M.lh, anchor = Math.round((M.sTop - M.codeTop - M.padTop) / oldLh);
+      measure();
+      if (M.lh !== oldLh) {   // font size changed: keep the top line
+        M.sTop = Math.max(0, M.codeTop + M.padTop + anchor * M.lh);
+        scrollWrite = true;
+      }
+      f |= DECOR_ALL;
+    }
+    if (f & (FL.METRICS | FL.RESTORE | FL.RELAYOUT) || !M.vh) { M.vw = surface.clientWidth; M.vh = surface.clientHeight; }
+    if (!M.vw || !M.vh) { M.visible = false; flags |= f | FL.REBIND; return; }
+    M.codeTop = noticeEl.hidden ? 0 : NOTICE_H;
+
+    // 2. the document
+    if (!Doc.verify(buf)) { Doc.resync(buf); f |= FL.REBIND; }
+    const doc = buf.doc, n = buf.lines.length;
+
+    // 3. what changed since this view last rendered
+    let all = !!(f & FL.REBIND) || st.seen < 0;
+    let recs = null;
+    if (!all) { recs = Doc.since(buf, st.seen); if (recs === null) all = true; }
+    st.seen = doc.seq;
+    const dirty = [], fix = [];
+    let splice = null;
+    if (!all && recs.length) {
+      let count = false;
+      for (const r of recs) if (r.added !== r.removed) count = true;
+      if (!count) for (const r of recs) { dirty.push([r.start, r.start + r.added]); fix.push(r.start + r.added); }
+      else if (recs.length === 1) splice = recs[0];
+      else all = true;
+    }
+    if (lexDirty.length) {
+      if (splice) { splice = null; all = true; }
+      if (!all) for (const r of lexDirty) { dirty.push([r.a, r.b]); fix.push(r.b); }
+      lexDirty = [];
     }
 
-    frag.appendChild(caretEl);
-    codeEl.replaceChildren(frag);
-    sigs = buf.shown > 1 ? ensureSigs(buf) : null;   // only shared buffers pay for signatures
-    measure();
-    findOnRender();
+    // 4. sizes (before any scroll write, so the browser never clamps to the old height)
+    const lh = M.lh, padTop = M.padTop;
+    const gw = gutterWidth(n, M.cw);
+    if (gw !== M.gw) { M.gw = gw; f |= DECOR_ALL; }
+    if (last.gw !== gw) { codeEl.style.setProperty('--gw', gw + 'px'); last.gw = gw; }
+    const size = docSize({ n, lh, cw: M.cw, maxLen: Doc.maxCols(buf), gw, vw: M.vw, tw: M.fs * 2.4, padTop, padBottom: PAD_BOTTOM });
+    const w = Math.ceil(size.w);
+    if (last.h !== size.h) { codeEl.style.height = size.h + 'px'; last.h = size.h; }
+    if (last.w !== w) { codeEl.style.width = w + 'px'; last.w = w; }
+    const maxTop = Math.max(0, M.codeTop + size.h - M.vh);
+    if (M.sTop > maxTop) { M.sTop = maxTop; scrollWrite = true; }   // bulk delete: the document got shorter
+
+    // 5. reveal / scrollToLine targets (from the cached metrics)
+    const h = head();
+    if (f & FL.REVEAL) {
+      const r = revealScroll({
+        line: h.y, col: h.x, sTop: M.sTop, sLeft: M.sLeft, vw: M.vw, vh: M.vh, codeTop: M.codeTop, padTop, lh, cw: M.cw, gw,
+        mode: f & FL.CENTER ? 'center' : 'nearest',
+      });
+      if (r.top !== null) { const t = Math.min(maxTop, Math.max(0, r.top)); if (t !== M.sTop) { M.sTop = t; scrollWrite = true; } }
+      if (r.left !== null) { const l = Math.max(0, r.left); if (l !== M.sLeft) { M.sLeft = l; scrollWrite = true; } }
+    }
+    if ((f & FL.SCROLLTO) && scrollReq) {
+      const { line, align } = scrollReq;
+      scrollReq = null;
+      const yTop = M.codeTop + padTop + Math.min(line, n - 1) * lh;
+      let t = null;
+      if (align === 'start') t = yTop;
+      else if (align === 'nearest') { if (yTop < M.sTop) t = yTop - padTop; else if (yTop + lh > M.sTop + M.vh) t = yTop + lh - M.vh; }
+      else t = yTop - (M.vh - lh) / 2;
+      if (t !== null) { t = Math.min(maxTop, Math.max(0, Math.round(t))); if (t !== M.sTop) { M.sTop = t; scrollWrite = true; } }
+    }
+
+    // 6. node window
+    const prevFirst = first;
+    if (splice && !applySplice(splice)) all = true;
+    const vis = visibleRange({ sTop: M.sTop, vh: M.vh, codeTop: M.codeTop, padTop, lh, n });
+    const screen = Math.max(1, Math.ceil(M.vh / lh));
+    const cur = nodes.length && first + nodes.length <= n ? { first, last: first + nodes.length } : null;
+    const win = windowFor(vis, { n, screenLines: screen, cur });
+    const moved = win.first !== first || win.last - win.first !== nodes.length;
+    setWindow(win.first, win.last - win.first);
+
+    // 7. tokens for the window (budgeted; the rest is provisional and finished by the background pass)
+    const r = Lexer.advance(lx, buf.lines, { to: win.last, budgetMs: 4, now: () => performance.now(), want: [{ a: win.first, b: win.last }] });
+    if (r.changed) {
+      dirty.push([r.changed.a, r.changed.b]); fix.push(r.changed.b);
+      for (const v of viewsShowing(buf)) if (v !== view) v.lexChanged(r.changed);
+    }
+    if (moved && Math.abs(win.first - prevFirst) > screen) {
+      const keep = [];
+      for (const v of viewsShowing(buf)) keep.push(v.keepRange());
+      Lexer.trim(lx, keep);
+    }
+
+    // 8. patch the nodes
+    const len = nodes.length;
+    for (let i = 0; i < len; i++) {
+      const y = first + i, el = nodes[i];
+      if (all || el._y !== y || (dirty.length && inRanges(dirty, y))) bind(el, y);
+    }
+    if (splice) fix.push(splice.start + splice.added);
+    for (const e of fix) {   // blank lines below a changed line inherit its indent level
+      for (let y = Math.max(e, first); y < first + len && !buf.lines[y].trim(); y++) {
+        const el = nodes[y - first], lvl = levelAt(buf, y);
+        if (el._lvl !== lvl) setLvl(el, lvl);
+      }
+    }
+
+    // 9. decorations (computed geometry, visible lines only)
+    const wf = first, wl = first + len;
+    const redraw = moved || all || (f & FL.SEL) || (f & FL.DECOR);
+    paintCur();
+    paintCaret();
+    if (redraw) paintSel(wf, wl);
+    if (f & (FL.CARET | FL.DECOR | FL.REBIND)) paintBrk(wf, wl);
+    if (F.open && F.view === view) {
+      if (f & FL.CARET) fSetCount();
+      if (redraw || (f & (FL.FIND | FL.CARET))) paintFind();
+    }
+
+    // 10. scroll write (sizes are already right)
+    if (scrollWrite) {
+      surface.scrollTop = M.sTop;
+      surface.scrollLeft = M.sLeft;
+    }
+    if ((f & FL.CARET) && view === activeView && Engine.onSel) Engine.onSel({ line: st.sel.hy + 1, col: st.sel.hx + 1 });   // status bar follows the focused group only
+    if (lx.resume < n) bgSchedule(buf);
   }
 
   /* --------------------------------------------------------------- paint */
-
-  let brkEls = [];
 
   function head() { return { x: st.sel.hx, y: st.sel.hy }; }
 
@@ -1463,54 +885,76 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
   }
 
   function paintCur() {
-    const buf = active;
-    lineEls.forEach((l) => l.classList.remove('cur'));
-    lineEls[st.sel.hy]?.classList.add('cur');
+    const y = st.sel.hy;
+    const want = y >= first && y < first + nodes.length ? nodes[y - first] : null;
+    if (curEl && curEl !== want) curEl.classList.remove('cur');
+    if (want && want !== curEl) want.classList.add('cur');
+    curEl = want;
   }
 
   function paintCaret() {
     const { x, y } = head();
-    const h = fs * 1.15;
-    caretEl.style.height = `${h}px`;
-    caretEl.style.left = `${contentX + x * cw - 1}px`;
-    caretEl.style.top = `${padTop + y * lh + (lh - h) / 2}px`;
+    const hgt = M.fs * 1.15;
+    if (last.caretH !== hgt) { caretEl.style.height = `${hgt}px`; last.caretH = hgt; }
+    const t = `translate(${M.gw + x * M.cw - 1}px, ${M.padTop + y * M.lh + (M.lh - hgt) / 2}px)`;
+    caretEl.style.transform = t;
+    ta.style.transform = t;   // the hidden input follows the caret (IME popup, no scroll jumps)
   }
 
-  function paintSel() {
+  // pooled rect layers: only the visible lines have rects; unused pooled rects are detached
+  function setRects(layer, poolArr, used, rects, cls) {
+    for (let i = 0; i < rects.length; i++) {
+      let el = poolArr[i];
+      if (!el) { el = document.createElement('div'); el.className = cls; poolArr[i] = el; }
+      if (!el.parentNode) layer.appendChild(el);
+      const rc = rects[i];
+      const key = `${rc.left},${rc.top},${rc.width},${rc.height}`;
+      if (el._k !== key) {
+        el._k = key;
+        el.style.left = `${rc.left}px`; el.style.top = `${rc.top}px`;
+        el.style.width = `${rc.width}px`; el.style.height = `${rc.height}px`;
+      }
+    }
+    for (let i = rects.length; i < used; i++) poolArr[i].remove();
+    return rects.length;
+  }
+
+  const selPool = [];
+  let selUsed = 0;
+  function paintSel(a, b) {
     const buf = active;
-    selLayer.replaceChildren();
-    const [x0, y0, x1, y1] = ord();
-    if (x0 === x1 && y0 === y1) return;
-    for (let y = y0; y <= y1; y++) {
-      const sc = y === y0 ? x0 : 0;
-      const ec = y === y1 ? x1 : buf.lines[y].length;
-      let w = (ec - sc) * cw;
-      if (w <= 0) w = cw * 0.6;                    // empty line / newline sliver
-      const r = document.createElement('div');
-      r.className = 'sel-rect';
-      r.style.left = `${contentX + sc * cw}px`;
-      r.style.top = `${padTop + y * lh}px`;
-      r.style.width = `${w}px`;
-      r.style.height = `${lh}px`;
-      selLayer.appendChild(r);
+    const rects = selRects(st.sel, a, b, (y) => buf.lines[y].length, { cw: M.cw, gw: M.gw, padTop: M.padTop, lh: M.lh });
+    selUsed = setRects(selLayer, selPool, selUsed, rects, 'sel-rect');
+  }
+  function clearSel() { for (let i = 0; i < selUsed; i++) selPool[i].remove(); selUsed = 0; }
+
+  const findPool = [];
+  let findUsed = 0;
+  function paintFind() {
+    const buf = active;
+    if (!F.open || F.view !== view || !buf || F.buf !== buf || !F.matches.length) { clearFind(); return; }
+    const wl = first + nodes.length;
+    const cur = fSelIdx();
+    const rects = [], idx = [];
+    for (let i = fLower(first, 0); i < F.matches.length; i++) {
+      const m = F.matches[i];
+      if (m.y >= wl) break;
+      rects.push({ left: M.gw + m.x * M.cw, top: M.padTop + m.y * M.lh, width: Math.max(m.len * M.cw, 2), height: M.lh });
+      idx.push(i);
+    }
+    findUsed = setRects(findLayer, findPool, findUsed, rects, 'find-rect');
+    for (let k = 0; k < idx.length; k++) {
+      const c = idx[k] === cur ? 'find-rect cur' : 'find-rect';
+      if (findPool[k].className !== c) findPool[k].className = c;
     }
   }
+  function clearFind() { for (let i = 0; i < findUsed; i++) findPool[i].remove(); findUsed = 0; }
 
-  function tokElAt(buf, y, x) {
-    const lc = lineEls[y]?.querySelector('.lc');
-    if (!lc) return null;
-    for (const sp of lc.children) {
-      const sx = Number(sp.dataset.x);
-      if (x >= sx && x < sx + sp.textContent.length) return sp;
-    }
-    return null;
-  }
-
-  // scan for the matching bracket, skipping strings/comments crudely
+  // scan for the matching bracket, skipping strings/comments crudely; bounded to MAX_BRK_SCAN lines each way
   function scanMatch(buf, y, x, open, shut, dir) {
     let depth = 0;
     const step = dir;
-    for (let yy = y; yy >= 0 && yy < buf.lines.length; yy += step) {
+    for (let yy = y; yy >= 0 && yy < buf.lines.length && Math.abs(yy - y) <= MAX_BRK_SCAN; yy += step) {
       const s = buf.lines[yy];
       const start = yy === y ? x : (dir > 0 ? 0 : s.length - 1);
       const end = dir > 0 ? s.length : -1;
@@ -1523,47 +967,38 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     return null;
   }
 
-  function paintBrk() {
-    if (active.laggy) return;                    // big file: scanning every line is too slow
+  const brkPool = [];
+  let brkUsed = 0;
+  const brkCache = { buf: null, rev: -1, y: -1, x: -1, res: null };
+  function clearBrk() { for (let i = 0; i < brkUsed; i++) brkPool[i].remove(); brkUsed = 0; }
+  function paintBrk(a, b) {
     const buf = active;
-    brkEls.forEach((e) => e.classList.remove('brkt'));
-    brkEls = [];
     const { x, y } = head();
     const line = buf.lines[y] || '';
     let ch = null, px = null, dir = 0;
     if (x < line.length && (PAIRS[line[x]] || CLOSER[line[x]])) { ch = line[x]; px = x; dir = PAIRS[ch] ? 1 : -1; }
     else if (x > 0 && (PAIRS[line[x - 1]] || CLOSER[line[x - 1]])) { ch = line[x - 1]; px = x - 1; dir = PAIRS[ch] ? 1 : -1; }
-    if (!ch) return;
-    const open = dir > 0 ? ch : CLOSER[ch];
-    const shut = dir > 0 ? PAIRS[ch] : ch;
-    const m = scanMatch(buf, y, px, open, shut, dir);
-    if (!m || (m.y === y && m.x === px)) return;
-    const a = tokElAt(buf, y, px);
-    const b = tokElAt(buf, m.y, m.x);
-    if (a) { a.classList.add('brkt'); brkEls.push(a); }
-    if (b) { b.classList.add('brkt'); brkEls.push(b); }
+    if (!ch) { clearBrk(); return; }
+    let m;
+    if (brkCache.buf === buf && brkCache.rev === buf.rev && brkCache.y === y && brkCache.x === px) m = brkCache.res;
+    else {
+      const open = dir > 0 ? ch : CLOSER[ch];
+      const shut = dir > 0 ? PAIRS[ch] : ch;
+      m = scanMatch(buf, y, px, open, shut, dir);
+      brkCache.buf = buf; brkCache.rev = buf.rev; brkCache.y = y; brkCache.x = px; brkCache.res = m;
+    }
+    if (!m || (m.y === y && m.x === px)) { clearBrk(); return; }
+    const rects = [];
+    for (const p of [{ y, x: px }, m]) {
+      if (p.y >= a && p.y < b) rects.push({ left: M.gw + p.x * M.cw, top: M.padTop + p.y * M.lh, width: M.cw, height: M.lh });
+    }
+    brkUsed = setRects(brkLayer, brkPool, brkUsed, rects, 'brk-rect');
   }
 
+  // reveal the caret on the next flush (scroll = false: decorations only)
   function paintAll(scroll = true) {
     if (!active) return;   // all tabs closed (delete in the tree): nothing to paint
-    paintCur();
-    paintCaret();
-    paintSel();
-    paintBrk();
-    findOnPaint();
-    if (view === activeView && Engine.onSel) Engine.onSel({ line: st.sel.hy + 1, col: st.sel.hx + 1 });   // status bar follows the focused group only
-    if (scroll) ensureVisible();
-  }
-
-  function ensureVisible() {
-    const sTop = surface.scrollTop, sl = surface.scrollLeft;
-    const vh = surface.clientHeight, vw = surface.clientWidth;
-    const yTop = padTop + head().y * lh;
-    if (yTop < sTop) surface.scrollTop = Math.max(0, yTop - padTop);
-    else if (yTop + lh > sTop + vh) surface.scrollTop = yTop + lh - vh;
-    const xL = contentX + head().x * cw;
-    if (xL < sl + contentX) surface.scrollLeft = Math.max(0, xL - contentX - 8);
-    else if (xL + cw * 2 > sl + vw) surface.scrollLeft = xL + cw * 2 - vw + 24;
+    schedule(DECOR_ALL | (scroll ? FL.REVEAL : 0));
   }
 
   /* ---------------------------------------------------------------- edit */
@@ -1577,6 +1012,9 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     if (coalesceKey && buf._coal === coalesceKey && now - buf._coalAt < 700) { buf._coalAt = now; return; }
     buf.undo.push(snapshot(buf));
     if (buf.undo.length > 200) buf.undo.shift();
+    let tot = 0;   // snapshot-lines budget: drop the oldest entries, always keep the newest 3
+    for (const u of buf.undo) tot += u.lines.length;
+    while (tot > UNDO_BUDGET && buf.undo.length > 3) tot -= buf.undo.shift().lines.length;
     buf.redo.length = 0;
     buf._coal = coalesceKey || null;
     buf._coalAt = now;
@@ -1585,14 +1023,15 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
   function afterEdit() {
     const buf = active;
     buf.rev++;
-    if (SNIP) snipSync(buf);   // before renderAll: mirrors paint in the same pass
+    if (SNIP) snipSync(buf);   // mirror writes go through Doc too
     if (!buf.dirty) {
       buf.dirty = true;
       Engine.onDirty?.(buf.id, true);
     }
-    renderAll();
-    paintAll();
-    if (buf.shown > 1) syncOthers(buf, view);   // other views of this buffer: patch the changed lines
+    st.mapped = buf.doc.seq;   // this view's selection was set by the command itself
+    schedule(DECOR_ALL | FL.REVEAL);   // the Doc records say what to patch
+    if (buf.shown > 1) for (const v of viewsShowing(buf)) if (v !== view) v.docChanged();   // other views: remap, then patch their own window
+    findOnRender();
   }
 
   function selText() {
@@ -1620,15 +1059,14 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     const [x0, y0, x1, y1] = ord();
     const parts = text.split('\n');
     if (parts.length === 1) {
-      if (y0 === y1) buf.lines[y0] = buf.lines[y0].slice(0, x0) + text + buf.lines[y0].slice(x1);
-      else buf.lines.splice(y0, y1 - y0 + 1, buf.lines[y0].slice(0, x0) + text + buf.lines[y1].slice(x1));
+      if (y0 === y1) Doc.setLine(buf, y0, buf.lines[y0].slice(0, x0) + text + buf.lines[y0].slice(x1));
+      else Doc.splice(buf, y0, y1 - y0 + 1, [buf.lines[y0].slice(0, x0) + text + buf.lines[y1].slice(x1)]);
     } else {   // multi-line text becomes real lines (paste, snippets)
       const tail = buf.lines[y1].slice(x1);
       const ins = parts.slice();
       ins[0] = buf.lines[y0].slice(0, x0) + ins[0];
       ins[ins.length - 1] += tail;
-      if (ins.length < 5000) buf.lines.splice(y0, y1 - y0 + 1, ...ins);
-      else buf.lines = buf.lines.slice(0, y0).concat(ins, buf.lines.slice(y1 + 1));
+      Doc.splice(buf, y0, y1 - y0 + 1, ins);
     }
     const cy = y0 + parts.length - 1;
     const cx = parts.length === 1 ? x0 + text.length : parts[parts.length - 1].length;
@@ -1659,7 +1097,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     // dedent a closer typed on an indentation-only line
     if (CLOSER[ch] && !selText() && line.slice(0, x).trim() === '' && x >= buf.unit) {
       pushUndo();
-      buf.lines[y] = line.slice(buf.unit);
+      Doc.setLine(buf, y, line.slice(buf.unit));
       collapse(x - buf.unit, y);
       insertText(ch);
       return;
@@ -1710,7 +1148,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
       cy = y0 + 1;
       cx = indent.length;
     }
-    buf.lines.splice(y0, y1 - y0 + 1, ...lines);
+    Doc.splice(buf, y0, y1 - y0 + 1, lines);
     collapse(cx, cy);
     clampSel();
     afterEdit();
@@ -1725,7 +1163,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     if (mod) { // ctrl+backspace: delete word left
       const line = buf.lines[y];
       const nx = wordBoundary(line, x, -1);
-      buf.lines[y] = line.slice(0, nx) + line.slice(x);
+      Doc.setLine(buf, y, line.slice(0, nx) + line.slice(x));
       collapse(nx, y);
       afterEdit();
       return;
@@ -1734,11 +1172,11 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
       const line = buf.lines[y];
       const a = line[x - 1], b = line[x];
       const isPair = b !== undefined && (PAIRS[a] === b || (QUOTES.has(a) && a === b));   // empty pair: delete both sides
-      buf.lines[y] = line.slice(0, x - 1) + line.slice(isPair ? x + 1 : x);
+      Doc.setLine(buf, y, line.slice(0, x - 1) + line.slice(isPair ? x + 1 : x));
       collapse(x - 1, y);
     } else { // join with previous line
       const prev = buf.lines[y - 1];
-      buf.lines.splice(y - 1, 2, prev + buf.lines[y]);
+      Doc.splice(buf, y - 1, 2, [prev + buf.lines[y]]);
       collapse(prev.length, y - 1);
     }
     afterEdit();
@@ -1752,9 +1190,9 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     if (x === line.length && y === buf.lines.length - 1) return;
     pushUndo();
     if (x < line.length) {
-      buf.lines[y] = line.slice(0, x) + line.slice(x + 1);
+      Doc.setLine(buf, y, line.slice(0, x) + line.slice(x + 1));
     } else {
-      buf.lines.splice(y, 2, line + buf.lines[y + 1]);
+      Doc.splice(buf, y, 2, [line + buf.lines[y + 1]]);
     }
     afterEdit();
   }
@@ -1765,12 +1203,12 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     const { x, y } = head();
     const line = buf.lines[y];
     if (x >= line.length) {
-      if (y < buf.lines.length - 1) { pushUndo(); buf.lines.splice(y, 2, line + buf.lines[y + 1]); afterEdit(); }
+      if (y < buf.lines.length - 1) { pushUndo(); Doc.splice(buf, y, 2, [line + buf.lines[y + 1]]); afterEdit(); }
       return;
     }
     pushUndo();
     const nx = wordBoundary(line, x, 1);
-    buf.lines[y] = line.slice(0, x) + line.slice(nx);
+    Doc.setLine(buf, y, line.slice(0, x) + line.slice(nx));
     afterEdit();
   }
 
@@ -1784,10 +1222,10 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
       if (dedent) {
         const m = buf.lines[y].match(new RegExp(`^ {1,${buf.unit}}`));
         const n = m ? m[0].length : 0;
-        buf.lines[y] = buf.lines[y].slice(n);
+        Doc.setLine(buf, y, buf.lines[y].slice(n));
         if (y === y0) dHead = -n;
       } else {
-        buf.lines[y] = pad + buf.lines[y];
+        Doc.setLine(buf, y, pad + buf.lines[y]);
         if (y === y0) dHead = buf.unit;
       }
     }
@@ -1839,7 +1277,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
         const removed = rest.startsWith(' ') ? open.length + 1 : open.length;
         if (rest.startsWith(' ')) rest = rest.slice(1);
         if (close) rest = rest.replace(new RegExp(`\\s?${close.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`), '');
-        buf.lines[y] = line.slice(0, at) + rest;
+        Doc.setLine(buf, y, line.slice(0, at) + rest);
         pos[y] = at; delta[y] = -removed;
       }
     } else {
@@ -1847,7 +1285,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
       const pre = open + ' ';
       for (const y of ys) {
         const line = buf.lines[y];
-        buf.lines[y] = line.slice(0, m) + pre + line.slice(m) + (close ? ' ' + close : '');
+        Doc.setLine(buf, y, line.slice(0, m) + pre + line.slice(m) + (close ? ' ' + close : ''));
         pos[y] = m; delta[y] = pre.length;
       }
     }
@@ -1866,10 +1304,10 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     const block = buf.lines.slice(y0, y1 + 1);
     pushUndo();
     if (dir > 0) {
-      buf.lines.splice(y1 + 1, 0, ...block);
+      Doc.splice(buf, y1 + 1, 0, block);
       st.sel.ay += block.length; st.sel.hy += block.length;   // selection follows the lower copy
     } else {
-      buf.lines.splice(y0, 0, ...block);                        // selection stays on the upper copy
+      Doc.splice(buf, y0, 0, block);                            // selection stays on the upper copy
     }
     st.goalCol = null;
     afterEdit();
@@ -1881,11 +1319,11 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     if (dir < 0 ? y0 === 0 : y1 === buf.lines.length - 1) return;
     pushUndo();
     if (dir < 0) {
-      const [moved] = buf.lines.splice(y0 - 1, 1);
-      buf.lines.splice(y1, 0, moved);
+      const moved = buf.lines[y0 - 1];
+      Doc.splice(buf, y0 - 1, y1 - y0 + 2, [...buf.lines.slice(y0, y1 + 1), moved]);
     } else {
-      const [moved] = buf.lines.splice(y1 + 1, 1);
-      buf.lines.splice(y0, 0, moved);
+      const moved = buf.lines[y1 + 1];
+      Doc.splice(buf, y0, y1 - y0 + 2, [moved, ...buf.lines.slice(y0, y1 + 1)]);
     }
     st.sel.ay += dir; st.sel.hy += dir;
     afterEdit();
@@ -1896,8 +1334,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     const [y0, y1] = lineRange();
     const x = st.sel.hx;
     pushUndo();
-    buf.lines.splice(y0, y1 - y0 + 1);
-    if (!buf.lines.length) buf.lines.push('');
+    Doc.splice(buf, y0, y1 - y0 + 1, []);
     const ny = Math.min(y0, buf.lines.length - 1);
     collapse(Math.min(x, buf.lines[ny].length), ny);
     afterEdit();
@@ -1909,7 +1346,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     const ind = indentOf(buf.lines[y]);
     pushUndo();
     const at = below ? y + 1 : y;
-    buf.lines.splice(at, 0, ind);
+    Doc.splice(buf, at, 0, [ind]);
     collapse(ind.length, at);
     afterEdit();
   }
@@ -2041,7 +1478,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
   }
 
   function page(d, extend) {
-    const lines = Math.max(1, Math.floor(surface.clientHeight / lh) - 2);
+    const lines = Math.max(1, Math.floor(M.vh / M.lh) - 2);
     moveV(d * lines, extend);
   }
 
@@ -2075,7 +1512,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     const s = buf.undo.pop();
     if (!s) return;
     buf.redo.push(snapshot(buf));
-    buf.lines = s.lines;
+    Doc.replaceAll(buf, s.lines);
     st.sel = s.sel;
     clampSel();
     afterEdit();
@@ -2087,7 +1524,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     const s = buf.redo.pop();
     if (!s) return;
     buf.undo.push(snapshot(buf));
-    buf.lines = s.lines;
+    Doc.replaceAll(buf, s.lines);
     st.sel = s.sel;
     clampSel();
     afterEdit();
@@ -2096,19 +1533,21 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
   /* ------------------------------------------------------------- pointer */
 
   function posFromEvent(ev) {
-    const r = codeEl.getBoundingClientRect();
-    let y = Math.floor((ev.clientY - r.top - padTop) / lh);
-    y = Math.min(Math.max(0, y), active.lines.length - 1);
-    let x = Math.round((ev.clientX - r.left - contentX) / cw);
-    x = Math.min(Math.max(0, x), active.lines[y].length);
-    return { x, y };
+    const buf = active;
+    return hit({
+      clientX: ev.clientX, clientY: ev.clientY, codeRect: codeEl.getBoundingClientRect(),
+      padTop: M.padTop, lh: M.lh, cw: M.cw, gw: M.gw, n: buf.lines.length, lineLen: (y) => buf.lines[y].length,
+    });
   }
 
   // manual multi-click tracking — PointerEvent.detail is 0 on pointerdown
   let lastClick = { t: 0, x: 0, y: 0, n: 0 };
+  let dragEnd = null;   // stops the running selection drag (pointerup / cancel / destroy)
+  const DRAG_BAND = 24; // CSS px from the surface edge where a drag starts scrolling
 
   on(codeEl, 'pointerdown', (e) => {
     if (e.button !== 0 || !active) return;
+    dragEnd?.();
     const now = performance.now();
     const same = now - lastClick.t < 400
       && Math.abs(e.clientX - lastClick.x) < 5
@@ -2128,24 +1567,57 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     paintAll();
     e.preventDefault();
 
-    const move = (ev) => {
-      if (!active) return;
-      const q = posFromEvent(ev);
+    // drag: the last pointer position is re-hit every frame; ONE rAF loop is the only scroll writer while it runs
+    const pos = { x: e.clientX, y: e.clientY };
+    const buf0 = active, st0 = st;
+    let loopRaf = 0;
+    const apply = () => {
+      if (active !== buf0 || st !== st0) { up(); return; }   // the view moved on to another buffer: the drag is over
+      const q = posFromEvent({ clientX: pos.x, clientY: pos.y });
       st.sel.hx = q.x; st.sel.hy = q.y;
       st.goalCol = null;
-      paintAll();
+      paintAll(false);
     };
-    // pointerup, pointercancel and lostpointercapture all end the selection drag
+    const move = (ev) => {
+      if (ev.buttons === 0) { up(); return; }   // the release was missed (outside the window, synthetic events)
+      pos.x = ev.clientX; pos.y = ev.clientY; apply();
+    };
+    const loop = () => {
+      loopRaf = 0;
+      if (!active || dead || active !== buf0) { up(); return; }
+      const r = surface.getBoundingClientRect();
+      let dy = 0, dx = 0;
+      if (pos.y < r.top + DRAG_BAND) dy = -Math.min(40, (r.top + DRAG_BAND - pos.y) / 2);
+      else if (pos.y > r.bottom - DRAG_BAND) dy = Math.min(40, (pos.y - (r.bottom - DRAG_BAND)) / 2);
+      if (pos.x > r.right - DRAG_BAND) dx = Math.min(40, (pos.x - (r.right - DRAG_BAND)) / 2);
+      else if (pos.x < r.left + M.gw && M.sLeft > 0) dx = -Math.min(40, (r.left + M.gw - pos.x) / 2 + 1);
+      if (dy || dx) {
+        surface.scrollTop += dy;
+        surface.scrollLeft += dx;
+        M.sTop = surface.scrollTop; M.sLeft = surface.scrollLeft;
+        if (st) { st.scrollTop = M.sTop; st.scrollLeft = M.sLeft; }
+        apply();
+      }
+      loopRaf = requestAnimationFrame(loop);
+    };
+    // pointerup / pointercancel end the selection drag
     const up = () => {
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
       window.removeEventListener('pointercancel', up);
-      window.removeEventListener('lostpointercapture', up);
+      window.removeEventListener('blur', up);
+      if (loopRaf) cancelAnimationFrame(loopRaf);
+      loopRaf = 0;
+      try { codeEl.releasePointerCapture(e.pointerId); } catch { /* not captured */ }
+      if (dragEnd === up) dragEnd = null;
     };
+    dragEnd = up;
+    try { codeEl.setPointerCapture(e.pointerId); } catch { /* synthetic pointer */ }
     on(window, 'pointermove', move);
     on(window, 'pointerup', up);
     on(window, 'pointercancel', up);
-    on(window, 'lostpointercapture', up);
+    on(window, 'blur', up);
+    loopRaf = requestAnimationFrame(loop);
   });
 
   on(ta, 'focus', () => caretEl.classList.remove('off'));
@@ -2155,7 +1627,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
 
   on(ta, 'keydown', (e) => {
     if (e.isComposing) return;
-    if (surface.offsetParent === null) return;   // editor hidden (settings/welcome)
+    if (!M.visible) return;   // editor hidden (settings/welcome)
     const mod = e.ctrlKey || e.metaKey;
     const k = e.key;
     // Ctrl/Cmd+Alt+Arrow = focus the neighbouring group (app.js): never a caret move. AltGr layouts report
@@ -2267,27 +1739,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     fCount.textContent = t;
     fCount.classList.toggle('none', none);
   }
-  function fPaint() {
-    findLayer.replaceChildren();
-    if (!F.open || F.view !== view || !active || F.buf !== active || !F.matches.length) return;
-    const sTop = surface.scrollTop, vh = surface.clientHeight;
-    const y0 = Math.max(0, Math.floor((sTop - padTop) / lh) - 1);
-    const y1 = Math.ceil((sTop + vh - padTop) / lh) + 1;
-    const cur = fSelIdx();
-    const frag = document.createDocumentFragment();
-    for (let i = fLower(y0, 0); i < F.matches.length; i++) {
-      const m = F.matches[i];
-      if (m.y > y1) break;
-      const r = document.createElement('div');
-      r.className = i === cur ? 'find-rect cur' : 'find-rect';
-      r.style.left = `${contentX + m.x * cw}px`;
-      r.style.top = `${padTop + m.y * lh}px`;
-      r.style.width = `${Math.max(m.len * cw, 2)}px`;
-      r.style.height = `${lh}px`;
-      frag.appendChild(r);
-    }
-    findLayer.appendChild(frag);
-  }
+  function fPaint() { schedule(FL.FIND); }
   function fButtons() {
     if (F.view !== view) return;
     const ro = !!active?.readOnly;
@@ -2306,28 +1758,17 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
   function fSchedule() {
     if (!F.open || F.view !== view) return;
     clearTimeout(F.timer);
-    F.timer = setTimeout(fRecompute, 100);
+    F.timer = setTimeout(fRecompute, active && active.lines.length > INDEX_HARD ? FIND_DEBOUNCE_BIG : FIND_DEBOUNCE);
   }
-  function findOnRender() {   // end of renderAll
+  function findOnRender() {   // content or buffer of this view changed
     if (!F.open || F.view !== view) return;
     if (F.buf !== active) { F.matches = []; F.buf = active; fRecompute(); } else fSchedule();
   }
-  function findOnPaint() {    // end of paintAll: caret moved → current match / counter
-    if (!F.open || F.view !== view) return;
-    fSetCount(); fPaint();
-  }
-  on(surface, 'scroll', () => {
-    if (!F.open || F.view !== view || F.raf) return;
-    F.raf = requestAnimationFrame(() => { F.raf = 0; fPaint(); });
-  }, { passive: true });
+  // bring a match into view: centered when it is off screen, minimal otherwise (the flush applies it)
   function fReveal(m) {
-    const top = padTop + m.y * lh, sTop = surface.scrollTop, vh = surface.clientHeight;
-    if (top < sTop + 40 || top + lh > sTop + vh) surface.scrollTop = Math.max(0, top - vh / 2 + lh);
-    const xl = contentX + m.x * cw, xr = xl + m.len * cw;
-    const sl = surface.scrollLeft, vw = surface.clientWidth;
-    if (xl < sl + contentX) surface.scrollLeft = Math.max(0, xl - contentX - 8);
-    else if (xr > sl + vw) surface.scrollLeft = xr - vw + 40;
-    fPaint();
+    const top = M.codeTop + M.padTop + m.y * M.lh;
+    const out = top < M.sTop + 40 || top + M.lh > M.sTop + M.vh;
+    schedule(FL.REVEAL | FL.FIND | (out ? FL.CENTER : 0));
   }
   function fSelect(m) {
     st.sel = { ax: m.x, ay: m.y, hx: m.x + m.len, hy: m.y };
@@ -2388,7 +1829,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     const r = fReplaceLines(active.lines, F.q, fOpts(), fRepl.value);
     if (r.error || !r.count) return;
     pushUndo();                 // one snapshot → the whole replace is one undo step
-    active.lines = r.lines;
+    Doc.replaceAll(active, r.lines);
     collapse(st.sel.hx, st.sel.hy);
     clampSel();
     afterEdit();
@@ -2409,7 +1850,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     F.anchor = { x: x0, y: y0 };
   }
   function fOpen(rep) {
-    if (!active || !fwEl || surface.offsetParent === null) return;
+    if (!active || !fwEl || !M.visible) return;
     const wasOpen = F.open;
     if (F.view && F.view !== view) { F.view.find.clearLayer(); clearTimeout(F.timer); F.timer = 0; }
     F.view = view;                                     // the widget follows the view it searches
@@ -2428,7 +1869,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     F.open = false;
     clearTimeout(F.timer); F.timer = 0;
     fwEl.classList.remove('open');
-    findLayer.replaceChildren();
+    clearFind();
     F.matches = [];
     focus();
   }
@@ -2448,9 +1889,17 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
 
   const acOps = {
     get view() { return view; }, ta,
-    caretRect: () => caretEl.getBoundingClientRect(),
+    // caret box in viewport coordinates, from geometry (one codeEl rect read; flush first so sizes are current)
+    caretRect: () => {
+      flushPending();
+      const r = codeEl.getBoundingClientRect();
+      const { x, y } = head();
+      const h = M.fs * 1.15;
+      const left = r.left + M.gw + x * M.cw - 1, top = r.top + M.padTop + y * M.lh + (M.lh - h) / 2;
+      return { left, top, right: left + 2, bottom: top + h, width: 2, height: h };
+    },
     surfRect: () => surface.getBoundingClientRect(),
-    cw: () => cw,
+    cw: () => M.cw,
   };
   const AC_NAV = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End']);
 
@@ -2559,7 +2008,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     if (SNIP.view !== view || SNIP.buf !== buf || SNIP.rev + 1 !== buf.rev) { snipEnd(); return; }
     const r = Complete.snipUpdate(SNIP, buf.lines, head());
     if (r.end) { snipEnd(); return; }
-    for (const m of r.edits) buf.lines[m.y] = buf.lines[m.y].slice(0, m.x) + m.text + buf.lines[m.y].slice(m.x + m.len);
+    for (const m of r.edits) Doc.setLine(buf, m.y, buf.lines[m.y].slice(0, m.x) + m.text + buf.lines[m.y].slice(m.x + m.len));
     if (r.caretDx) { st.sel.ax += r.caretDx; st.sel.hx += r.caretDx; }
     SNIP.rev = buf.rev;
   }
@@ -2567,7 +2016,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
   // keys while a popup or a snippet session exists; true = consumed. Never consumes keys it has no state for.
   function acKey(e) {
     const buf = active;
-    if (!buf || buf.readOnly) return false;
+    if (!buf || buf.readOnly || (buf.idx && buf.idx.skip && !SNIP)) return false;   // index off: Ctrl+Space passes through
     const k = e.key;
     const mod = e.ctrlKey || e.metaKey;
     if (e.code === 'Space' && e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) { acSchedule('manual'); return true; }
@@ -2621,7 +2070,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     acScrollRaf = requestAnimationFrame(() => {
       acScrollRaf = 0;
       if (AC.view !== view) return;
-      const r = caretEl.getBoundingClientRect(), g = surface.getBoundingClientRect();
+      const r = acOps.caretRect(), g = surface.getBoundingClientRect();
       if (r.bottom < g.top || r.top > g.bottom) acClose(); else acPlace();
     });
   }
@@ -2635,8 +2084,24 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     }, 0);
   });
   on(ta, 'compositionstart', () => acClose());
-  const acRo = typeof ResizeObserver === 'function' ? new ResizeObserver(() => { if (AC.view === view) acClose(); }) : null;
-  acRo?.observe(surface);
+  // one observer: visibility (hidden / collapsed groups have no size), window growth, popup placement
+  const ro = typeof ResizeObserver === 'function' ? new ResizeObserver((ents) => {
+    const cr = ents[ents.length - 1].contentRect;
+    const vis = cr.width > 0 && cr.height > 0;
+    const was = M.visible;
+    M.visible = vis;
+    if (AC.view === view) acClose();
+    if (!active || !vis) return;
+    if (!was) { M.dirty = true; schedule(FL.RESTORE | FL.REBIND | DECOR_ALL | FL.METRICS); }   // shown again: re-measure, restore scroll
+    else schedule(FL.METRICS);
+  }) : null;
+  ro?.observe(surface);
+  on(surface, 'scroll', () => {
+    if (reparenting) return;
+    M.sTop = surface.scrollTop; M.sLeft = surface.scrollLeft;
+    if (st) { st.scrollTop = M.sTop; st.scrollLeft = M.sLeft; }
+    schedule(0);   // the flush moves the window and redraws the visible decorations
+  }, { passive: true });
 
   /* ------------------------------------------------------- view services */
 
@@ -2651,10 +2116,13 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
       noticeEl.dataset.kind = n.kind === 'block' ? 'block' : 'warn';
       noticeEl.hidden = false;
     } else noticeEl.hidden = true;
+    M.codeTop = noticeEl.hidden ? 0 : NOTICE_H;
   }
   on(noticeX, 'click', () => {
     if (st) st.noticeOff = true;
     noticeEl.hidden = true;
+    M.codeTop = 0;
+    schedule(FL.METRICS);
   });
 
   // stop showing the current buffer (switch / clear / destroy)
@@ -2662,11 +2130,11 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     if (!active) return;
     if (AC.view === view) acClose();
     if (SNIP && SNIP.view === view) snipEnd();
-    st.scrollTop = surface.scrollTop;
-    st.scrollLeft = surface.scrollLeft;
+    if (M.visible) { st.scrollTop = M.sTop; st.scrollLeft = M.sLeft; }
     active.shown = Math.max(0, active.shown - 1);
-    if (active.shown < 2) { active.shadow = null; active.sigs = null; active.sigsRev = -1; }
+    if (!active.shown) Lexer.trim(active.lex, 0, 0);   // nobody shows it: drop the cached token arrays
     active = null; st = null;
+    lexDirty = [];
   }
 
   function show(bufId, opts = {}) {
@@ -2676,31 +2144,33 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
       unshow();
       active = buf;
       active.shown++;
-      if (active.shown === 2) active.shadow = active.lines.slice();
       st = viewState(buf, id, opts.from);
-    } else {
-      st.scrollTop = surface.scrollTop;
-      st.scrollLeft = surface.scrollLeft;
+    } else if (M.visible) {
+      st.scrollTop = M.sTop;
+      st.scrollLeft = M.sLeft;
     }
     clampSel();
-    renderAll();
-    surface.scrollTop = st.scrollTop ?? surface.scrollTop;
-    if (st.scrollLeft != null) surface.scrollLeft = st.scrollLeft;
-    paintAll(false);
-    showNoticeBar();
+    showNoticeBar();                      // codeTop first: sizes and scroll depend on it
+    measure();                            // the one place besides relayout() that reads layout on purpose
+    M.visible = surface.clientWidth > 0 && surface.clientHeight > 0;
+    findOnRender();
+    schedule(FL.REBIND | DECOR_ALL | FL.RESTORE | FL.METRICS);
+    if (M.visible) flushNow();            // painted synchronously; hidden views finish on the observer's transition
+    bgSchedule(buf);
     return true;
   }
 
   function clear() {
     unshow();
-    lineEls = [];
-    sigs = null;
-    stale = false;
-    brkEls = [];
-    codeEl.replaceChildren();
+    flags = 0;
+    if (raf) { cancelAnimationFrame(raf); raf = 0; }
+    dropWindow();
     noticeEl.hidden = true;
+    M.codeTop = 0; M.sTop = 0; M.sLeft = 0;
+    codeEl.style.height = '0px'; codeEl.style.width = '0px';
+    last.h = 0; last.w = 0; last.n = -1;
     surface.scrollTop = 0;
-    if (F.view === view) { findLayer.replaceChildren(); F.buf = null; F.matches = []; }
+    if (F.view === view) { clearFind(); F.buf = null; F.matches = []; }
   }
 
   function focus() {
@@ -2708,13 +2178,19 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     ta.focus({ preventScroll: true });
   }
 
-  function relayout() { if (AC.view === view) acClose(); measure(); paintAll(false); }
+  // font size / zoom / fonts.ready: re-measure in the flush and keep the top line
+  function relayout() {
+    if (AC.view === view) acClose();
+    M.dirty = true;
+    schedule(FL.RELAYOUT | DECOR_ALL | FL.METRICS);
+    if (M.visible && active) flushNow();
+  }
 
-  on(surface, 'scroll', () => { if (reparenting) return; if (st) { st.scrollTop = surface.scrollTop; st.scrollLeft = surface.scrollLeft; } }, { passive: true });
   function restoreScroll() {
     if (!st) return;
-    if (st.scrollTop != null && surface.scrollTop !== st.scrollTop) surface.scrollTop = st.scrollTop;
-    if (st.scrollLeft != null && surface.scrollLeft !== st.scrollLeft) surface.scrollLeft = st.scrollLeft;
+    if (st.scrollTop != null) { M.sTop = st.scrollTop; if (surface.scrollTop !== st.scrollTop) surface.scrollTop = st.scrollTop; }
+    if (st.scrollLeft != null) { M.sLeft = st.scrollLeft; if (surface.scrollLeft !== st.scrollLeft) surface.scrollLeft = st.scrollLeft; }
+    schedule(0);
   }
 
   // visible surfaces only: hidden / collapsed views keep their saved offsets untouched
@@ -2725,85 +2201,71 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
   function applyScroll(sn) {
     if (!st || !sn) return;
     st.scrollTop = sn.top; st.scrollLeft = sn.left;
+    M.sTop = sn.top; M.sLeft = sn.left;
     if (surface.scrollTop !== sn.top) surface.scrollTop = sn.top;
     if (surface.scrollLeft !== sn.left) surface.scrollLeft = sn.left;
+    schedule(FL.METRICS | DECOR_ALL);
   }
 
   function reveal(line, col = 0) {
-    if (!active) return;
+    if (!active || !Number.isFinite(line) || !Number.isFinite(col)) return;
     const y = Math.min(Math.max(0, line - 1), active.lines.length - 1);
-    const x = Math.min(col, active.lines[y].length);
+    const x = Math.min(Math.max(0, col), active.lines[y].length);
     collapse(x, y);
-    paintAll();
-    surface.scrollTop = Math.max(0, padTop + y * lh - surface.clientHeight / 2 + lh);
+    schedule(DECOR_ALL | FL.REVEAL | FL.CENTER);
+    if (M.visible) flushNow();
     focus();
   }
 
-  // content changed through another view: repaint only the lines that differ
-  function markStale() { stale = true; }
-  function remap(ch) {
-    if (!active || !st) return;
-    st.sel = ViewSync.mapSel(st.sel, ch, active.lines);
-    st.goalCol = null;
-  }
-  function flushSync() {
-    if (!stale) return;
-    stale = false;
-    syncFromBuffer();
-  }
-  function syncFromBuffer() {
-    const buf = active;
-    if (!buf) return;
-    const next = buf.shown > 1 ? ensureSigs(buf) : null;
-    if (!next || !sigs || lineEls.length !== sigs.length) { renderAll(); paintAll(false); return; }
-    const ch = ViewSync.diffRange(sigs, next);
-    if (ch && Math.max(ch.prevEnd - ch.start, ch.nextEnd - ch.start) > 400) { renderAll(); paintAll(false); return; }
-    if (ch) {
-      let prevLevel = levelBefore(buf, ch.start);
-      const fresh = [];
-      for (let y = ch.start; y < ch.nextEnd; y++) {
-        const b = buildLine(buf, y, prevLevel);
-        prevLevel = b.lvl;
-        fresh.push(b.el);
-      }
-      const anchor = lineEls[ch.prevEnd] || caretEl;
-      for (let y = ch.start; y < ch.prevEnd; y++) lineEls[y].remove();
-      for (const el of fresh) codeEl.insertBefore(el, anchor);
-      lineEls.splice(ch.start, ch.prevEnd - ch.start, ...fresh);
-      if (ch.nextEnd !== ch.prevEnd) {
-        for (let y = ch.nextEnd; y < lineEls.length; y++) {
-          const el = lineEls[y];
-          el.dataset.ln = y + 1;
-          el.firstChild.textContent = y + 1;
-        }
-      }
-      sigs = next;
-    }
-    paintAll(false);
-    if (F.view === view) fSchedule();
+  // scroll a line into view without moving the caret; align = center | start | nearest
+  function scrollToLine(line, align = 'center') {
+    if (!active || !Number.isFinite(line)) return;
+    const y = Math.min(Math.max(0, Math.round(line) - 1), active.lines.length - 1);
+    scrollReq = { line: y, align: align === 'start' || align === 'nearest' ? align : 'center' };
+    schedule(FL.SCROLLTO);
+    if (M.visible) flushNow();
   }
 
-  // language / name changed (rekey): rebuild this view's DOM from the buffer
+  // another view of this buffer edited it: remap this selection through the new records, patch on the next flush
+  function docChanged() {
+    if (!active || !st) return;
+    const recs = Doc.since(active, st.mapped);
+    st.mapped = active.doc.seq;
+    if (recs === null) clampSel();
+    else if (recs.length) { st.sel = ViewSync.mapSelRecs(st.sel, recs, active.lines); st.goalCol = null; }
+    schedule(DECOR_ALL);
+    if (F.view === view) fSchedule();
+  }
+  // the lexer finished lines of this buffer (background pass / another view's flush): repaint those lines
+  function lexChanged(r) {
+    if (!active) return;
+    lexDirty.push({ a: r.a, b: r.b });
+    schedule(0);
+  }
+
+  // language / name changed (rekey): rebuild this view's window from the buffer
   function refresh() {
     if (!active) return;
-    renderAll();
-    paintAll(false);
+    schedule(FL.REBIND | DECOR_ALL);
+    if (M.visible) flushNow();
+    bgSchedule(active);
   }
 
   function destroy() {
+    dead = true;
+    dragEnd?.();
+    if (raf) cancelAnimationFrame(raf);
+    raf = 0;
     if (fwEl && fwEl.parentNode && host.contains(fwEl)) (document.getElementById('app') || document.body).appendChild(fwEl);
-    acRo?.disconnect();
+    ro?.disconnect();
     ac.abort();                                  // every listener of this view
     if (F.view === view) {
       clearTimeout(F.timer); F.timer = 0;
-      if (F.raf) cancelAnimationFrame(F.raf);
-      F.raf = 0; F.view = null; F.buf = null; F.matches = [];
+      F.view = null; F.buf = null; F.matches = [];
     }
     unshow();
     for (const b of buffers.values()) b.vs.delete(id);
-    lineEls.length = 0;
-    sigs = null;
-    brkEls = [];
+    nodes = []; pool.length = 0; curEl = null;
     codeEl.replaceChildren();
     surface.replaceChildren();
     surface.remove();
@@ -2813,12 +2275,16 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     id, host, surface, ta,
     get buf() { return active; },
     get state() { return st; },
-    show, clear, focus, relayout, restoreScroll, snapScroll, applyScroll, run: runLineCmd, reveal, refresh, paintStatus,
-    markStale, remap, flushSync, syncFromBuffer, destroy,
+    get visible() { return M.visible; },
+    show, clear, focus, relayout, restoreScroll, snapScroll, applyScroll, run: runLineCmd, reveal, scrollToLine, refresh, paintStatus,
+    docChanged, lexChanged, flushPending, destroy,
+    nodeCount: () => nodes.length,
+    winRange: () => ({ a: first, b: first + nodes.length }),
+    keepRange: () => { const sc = Math.max(1, Math.ceil(M.vh / M.lh)); return { a: Math.max(0, first - 2 * sc), b: first + nodes.length + 2 * sc }; },
     find: {
       open: fOpen, close: fClose, step: fStep, incremental: fIncremental,
       replaceOne: fReplaceOne, replaceAll: fReplaceAll, recompute: fRecompute,
-      clearLayer: () => findLayer.replaceChildren(),
+      clearLayer: clearFind,
     },
   };
   measure();
@@ -3039,8 +2505,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     buf.lang = detectLang(newId);
     Complete.setLang(buf.idx, buf.lang);   // identifier rules are per language
     buf.unit = unitFor(buf.lang);
-    buf.toksRev = -1;                 // the language may have changed
-    buf.sigs = null; buf.sigsRev = -1;
+    Lexer.setLang(buf.lex, Lang.def(buf.lang), buf.lines.length);   // the language may have changed
     buffers.set(newId, buf);          // overwrites a stale buffer left by a closed tab
     for (const v of viewsShowing(buf)) v.refresh();
     return true;
@@ -3164,6 +2629,9 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
       acClose();
     },
     find: FindAPI,
+    // test hook: counters and model reads that do not depend on the DOM (see STATS)
+    stats: STATS,
+    scrollToLine(line, align) { activeView?.scrollToLine(line, align); },
     rekey, closeUnder, saveMany, detectLang, langLabel,
     setPath(id, path) { return !!path && rekey(id, path); },   // untitled → real path
     dismissNotice() {},   // per-view since split editor: the bar closes itself

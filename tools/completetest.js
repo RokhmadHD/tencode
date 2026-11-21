@@ -281,8 +281,9 @@ function applyEdit(b, s, y, newLine, caretX) {
 /* ---- LIMITS match engine.js ---- */
 {
   const src = fs.readFileSync(path.join(__dirname, '..', 'web', 'engine.js'), 'utf8');
-  const g = (n) => +new RegExp(`const ${n} = (\\d+)`).exec(src)[1];
-  eq([C.LIMITS.soft, C.LIMITS.hard, C.LIMITS.lineCap], [g('SOFT_LINES'), g('HARD_LINES'), g('LINE_CAP')], 'LIMITS == engine.js constants');
+  const lang = fs.readFileSync(path.join(__dirname, '..', 'web', 'lang.js'), 'utf8');   // LINE_CAP moved to lang.js
+  const g = (n, s = src) => +new RegExp(`const ${n} = (\\d+)`).exec(s)[1];
+  eq([C.LIMITS.soft, C.LIMITS.hard, C.LIMITS.lineCap], [g('INDEX_SOFT'), g('INDEX_HARD'), g('LINE_CAP', lang)], 'LIMITS == engine.js / lang.js constants');
 }
 
 /* ---- perf ---- */

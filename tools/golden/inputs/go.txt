@@ -1,0 +1,13 @@
+package main
+
+import "fmt"
+
+type S struct{ n int }
+
+// Run prints.
+func (s *S) Run(x int) error {
+	raw := `raw
+multi`
+	fmt.Println("hi", x, raw)
+	return nil
+}

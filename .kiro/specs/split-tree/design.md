@@ -1,3 +1,5 @@
+> Superseded in part by `.kiro/specs/incremental-render/design.md`: rendering, viewsync signatures and the large-file limits.
+
 # Design: nested split tree (VS Code-style grid) for editor groups
 
 Base: HEAD 537d6ea (flat single-axis groups). Stack is locked: Tauri 2 (Rust) + vanilla JS, no bundler, no npm, no new dependencies. Pure logic stays in `web/groups.js` (UMD, Node-tested). No commit.

@@ -131,6 +131,20 @@ html[data-platform="mac"] .linux-controls { display: none; }
   user-select: none;
 }
 
+.side-head.has-acts { display: flex; align-items: center; gap: 8px; padding-right: 8px; }
+.side-head .sh-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.head-acts { flex: none; display: flex; align-items: center; gap: 2px; }
+.head-act {
+  display: grid; place-items: center; width: 22px; height: 22px; padding: 0;
+  border: 0; border-radius: 6px; background: transparent; color: var(--text-faint);
+  cursor: pointer; transition: color var(--t-fast) var(--ease), background var(--t-fast) var(--ease);
+}
+.head-act .icon { width: 15px; height: 15px; }
+.head-act:hover, .head-act:focus-visible { background: var(--bg-hover); color: var(--text); }
+.head-act:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.head-act[hidden] { display: none; }
+@media (prefers-reduced-motion: reduce) { .head-act { transition: none; } }
+
 /* ---------- file tree ---------- */
 .tree { flex: 1; overflow-y: auto; padding: 0 0 16px; user-select: none; }
 
@@ -446,25 +460,28 @@ html[data-platform="mac"] .linux-controls { display: none; }
 .ed-surface {
   position: absolute; inset: 0;    /* fills its group's .ed-body; anchor for the hidden input */
   overflow: auto;
+  overflow-anchor: none;           /* the line window moves under the scroll offset: no browser anchoring */
   background: var(--bg-editor);
 }
 
 .code {
   --tw: calc(var(--fs-code) * 2.4);   /* one indent = 4 chars × 0.6em advance */
-  position: relative;                 /* anchor for caret + selection layer */
+  --lh: 22px;                         /* integer line height, written by the engine (round(font-size × 1.65)) */
+  --gw: 44px;                         /* gutter width, written by the engine */
+  position: relative;                 /* anchor for caret + layers; width/height are written by the engine */
   font-family: var(--font-mono);
   font-size: var(--fs-code);
-  line-height: 1.65;
+  line-height: var(--lh);
   font-feature-settings: "calt" 1, "liga" 1;
-  padding: 10px 0 120px;
-  min-width: max-content;
 }
 
-.line { display: flex; min-width: 100%; }
+/* window of rendered lines: only the visible lines +/- one screen exist in the DOM */
+.vp { position: absolute; left: 0; top: 0; width: 100%; z-index: 0; }
+.line { display: flex; height: var(--lh); width: max-content; min-width: 100%; }
 .ln {
   flex: none;
   position: sticky; left: 0;         /* gutter stays put on horizontal scroll */
-  width: 44px; padding-right: 18px;
+  width: var(--gw); padding-right: 18px;
   text-align: right;
   color: var(--text-faint);
   background: var(--bg-editor);
@@ -493,11 +510,14 @@ html[data-platform="mac"] .linux-controls { display: none; }
 /* engine layers — engine.js renders caret, selection and input into .code */
 .sel-layer {
   position: absolute; inset: 0;
-  z-index: 1; pointer-events: none;
+  z-index: 2; pointer-events: none;
 }
 .sel-rect { position: absolute; background: var(--selection); border-radius: 2px; }
+/* bracket pair under the caret: rects from geometry (the line nodes are recycled) */
+.brk-layer { position: absolute; inset: 0; z-index: 1; pointer-events: none; }
+.brk-rect { position: absolute; background: var(--accent-soft); border-radius: 3px; }
 .ed-caret {
-  position: absolute; z-index: 2;
+  position: absolute; left: 0; top: 0; z-index: 3;
   width: 2px; border-radius: 1px;
   background: var(--accent); pointer-events: none;
   animation: blink 1.1s steps(2) infinite;
@@ -549,7 +569,6 @@ html[data-platform="mac"] .linux-controls { display: none; }
 .tk-life { color: var(--syn-type); font-style: italic; }
 .tk-p    { color: var(--syn-punct); }
 .tk-attr { color: var(--syn-kw); }
-.brkt    { color: var(--text); background: var(--accent-soft); border-radius: 3px; }
 
 /* ============================ bottom panel ============================ */
 .panel {
@@ -940,7 +959,7 @@ html[data-platform="mac"] .linux-controls { display: none; }
 .fw-rep-row { display: none; }
 .find-widget.replace .fw-rep-row { display: flex; }
 /* match highlights — drawn in .code below the text, scroll with it */
-.find-layer { position: absolute; inset: 0; pointer-events: none; }
+.find-layer { position: absolute; inset: 0; z-index: 1; pointer-events: none; }
 .find-rect {
   position: absolute; border-radius: 2px;
   background: color-mix(in srgb, var(--accent) 25%, transparent);

@@ -1,0 +1,5 @@
+-- SQL sample
+CREATE TABLE users (id INT PRIMARY KEY, name VARCHAR(40) NOT NULL);
+/* block
+   comment */
+select u.id, count(*) from users u where u.name = 'it''s' and u.id > 5 group by u.id;

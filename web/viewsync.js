@@ -42,12 +42,27 @@
     return { ax, ay, hx, hy };
   }
 
-  // identity of a rendered line: indent level (not for laggy buffers) + class/text of every token
-  function lineSig(line, toks, lvl, laggy) {
-    let s = laggy ? '|' : lvl + '|';
-    for (let i = 0; i < toks.length; i++) s += (i ? '\u0001' : '') + toks[i].cls + '\u0000' + toks[i].text;
-    return s;
+  // Doc change record { start, removed, added } -> the diffRange shape mapLine understands
+  const recChange = (r) => ({ start: r.start, prevEnd: r.start + r.removed, nextEnd: r.start + r.added });
+
+  // line index through a sequence of Doc records, in order, WITHOUT any column clamping (F2)
+  function mapLines(y, recs) {
+    for (let i = 0; i < recs.length; i++) y = Math.max(0, mapLine(y, recChange(recs[i])));
+    return y;
   }
 
-  return { diffRange, mapLine, mapSel, lineSig };
+  // selection through composed records: lines are mapped record by record without clamping,
+  // columns are clamped ONCE against the final document (an intermediate document is not available)
+  function mapSelRecs(sel, recs, lines) {
+    const last = Math.max(0, lines.length - 1);
+    const fix = (x, y) => {
+      const ny = Math.min(last, mapLines(y, recs));
+      return [Math.min(Math.max(0, x), (lines[ny] || '').length), ny];
+    };
+    const [ax, ay] = fix(sel.ax, sel.ay);
+    const [hx, hy] = fix(sel.hx, sel.hy);
+    return { ax, ay, hx, hy };
+  }
+
+  return { diffRange, mapLine, mapSel, recChange, mapLines, mapSelRecs };
 });

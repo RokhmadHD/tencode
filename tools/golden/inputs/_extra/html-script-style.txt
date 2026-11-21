@@ -1,0 +1,14 @@
+<div>
+<script>
+const a = `x
+${b}`;
+/* c
+*/
+</script>
+<style>
+a { color: red; /* x
+*/ }
+</style>
+<!-- c
+d -->
+</div>

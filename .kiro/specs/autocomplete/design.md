@@ -1,3 +1,5 @@
+> Superseded in part by `.kiro/specs/incremental-render/design.md`: rendering, viewsync signatures and the large-file limits.
+
 # Autocomplete (word completion + snippets): design
 
 Frontend only (vanilla JS, no bundler, no LSP, no Rust changes). Stack is locked: new pure module `web/complete.js` (UMD like `groups.js`/`viewsync.js`, `window.Complete`, required from Node in `tools/completetest.js`), plus a glue section in `web/engine.js`, popup CSS in `components.css`, settings wiring in `app.js`/`index.html`.

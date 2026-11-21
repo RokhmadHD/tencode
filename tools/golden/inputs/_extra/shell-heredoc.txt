@@ -1,0 +1,5 @@
+cat <<EOF
+line $X
+EOF
+echo "a
+b" done

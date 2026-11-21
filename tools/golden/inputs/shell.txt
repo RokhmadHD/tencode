@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+NAME="world $USER ${HOME}"
+if [ -f "$1" ]; then
+  echo "hi $NAME" --verbose -n | grep -i foo
+fi
+cat <<EOF
+$not_highlighted
+EOF
+for f in *.txt; do echo "$(basename "$f")"; done

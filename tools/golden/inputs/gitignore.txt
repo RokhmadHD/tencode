@@ -1,0 +1,4 @@
+# comment
+target/
+!keep.txt
+*.log

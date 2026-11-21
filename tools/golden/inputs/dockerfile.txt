@@ -1,0 +1,6 @@
+# Dockerfile sample
+FROM node:20 AS build
+ENV A=1
+WORKDIR /app
+RUN npm ci && echo "built $A"
+CMD ["node", "server.js"]

@@ -6,6 +6,7 @@ A minimal Tauri 2 code editor — the code is the hero, the chrome disappears.
 
 - Three themes (design tokens, switched live from the settings popover)
 - Vanilla editor engine — buffers, tokenizing, undo, bracket matching
+- Large files: virtualized rendering (about 100 line nodes whatever the file size), incremental syntax highlighting (an edit re-lexes only until the lexer state converges), files up to 100,000 lines editable (read-only above), indent guides and bracket matching at every size. Over 10,000 lines autocomplete is off (notice) and find re-counts after 250 ms.
 - Command palette for fast actions
 - Zen mode (chrome fades out, only the buffer remains)
 - Frameless window with a custom draggable titlebar
@@ -18,7 +19,7 @@ A minimal Tauri 2 code editor — the code is the hero, the chrome disappears.
   `Ctrl+Alt+Arrow` (`Cmd+Alt+Arrow` on macOS) focuses the neighbouring group by geometry (best effort: GNOME/XFCE/MATE bind it to workspace switching; use the palette entries Focus Group Left/Right/Up/Down there).
   Palette (`Editor Groups`): Move Tab to Left/Right/Up/Down Group, Split Down, Close Group, Maximize, Equalize, Toggle Layout Orientation (rotates the active group's split), Increase / Decrease
   Group Size. Layout is saved in `.tencode/session.json` as a v3 tree (v1 and v2 sessions still load).
-- **Autocomplete** (no LSP): word completion from every open buffer plus the language keywords, fuzzy ranked (prefix, then camelCase/underscore boundary, then subsequence; recent and nearby words first). Opens automatically after 2 identifier characters, never inside comments or strings. `Ctrl+Space` (`⌃ Space` on macOS) opens it manually anywhere; if IBus or the OS grabs that key, use the palette entry "Editor: Trigger Suggestions". `Up/Down/PageUp/PageDown/Home/End` move, `Enter` or `Tab` accept (replaces the typed prefix as one undo step), `Escape` closes. Enter inserts a newline instead when the list was opened automatically and you already typed the exact word. Snippets (rust, js/ts, python, go, c/cpp, html, css, shell, toml, markdown) are VS Code style (`$1`, `${1:placeholder}`, `$0`): `Tab` / `Shift+Tab` jump between stops, same-number stops mirror, `Escape` ends the session; type `fn`, `for`, `if`, `!` (html, Ctrl+Space) and press Tab. Switches in Settings and the palette: "Editor: Toggle Autocomplete" and "Editor: Toggle Snippets in Suggestions" (stored in localStorage, both on by default). Files over 2,000 lines index in the background; over 10,000 lines (read-only) and lines over 2,000 characters are skipped.
+- **Autocomplete** (no LSP): word completion from every open buffer plus the language keywords, fuzzy ranked (prefix, then camelCase/underscore boundary, then subsequence; recent and nearby words first). Opens automatically after 2 identifier characters, never inside comments or strings. `Ctrl+Space` (`⌃ Space` on macOS) opens it manually anywhere; if IBus or the OS grabs that key, use the palette entry "Editor: Trigger Suggestions". `Up/Down/PageUp/PageDown/Home/End` move, `Enter` or `Tab` accept (replaces the typed prefix as one undo step), `Escape` closes. Enter inserts a newline instead when the list was opened automatically and you already typed the exact word. Snippets (rust, js/ts, python, go, c/cpp, html, css, shell, toml, markdown) are VS Code style (`$1`, `${1:placeholder}`, `$0`): `Tab` / `Shift+Tab` jump between stops, same-number stops mirror, `Escape` ends the session; type `fn`, `for`, `if`, `!` (html, Ctrl+Space) and press Tab. Switches in Settings and the palette: "Editor: Toggle Autocomplete" and "Editor: Toggle Snippets in Suggestions" (stored in localStorage, both on by default). Files over 2,000 lines index in the background; over 10,000 lines (autocomplete off, notice) and lines over 2,000 characters are skipped.
   With a keyboard layout where `\` needs AltGr, use the palette entry "Split Editor Right".
   In the terminal, only `Ctrl+1` and `F6` reach the app; `Ctrl+\` and `Ctrl+2/3/4` stay with the shell.
 - Line editing: toggle comment (`Ctrl+/`), duplicate (`Shift+Alt+Up/Down`), move (`Alt+Up/Down`),
@@ -37,7 +38,7 @@ A minimal Tauri 2 code editor — the code is the hero, the chrome disappears.
   shell owns all keys except `Ctrl+\``, `Ctrl+Shift+P`, `Alt+1..8`, zoom keys and `Ctrl+,`. Max 8 terminals. The browser
   mock mode keeps the old fake terminal.
 - Vendored libraries: `web/vendor/xterm/` (@xterm/xterm 5.5.0 + addon-fit 0.10.0, MIT, see `web/vendor/README.md`).
-  Dev tools outside the app: `tools/termtest.js` (helper tests), `tools/splittest.js` + `tools/synctest.js` (split editor logic) and `tools/contrast.js` (ANSI palette contrast, WCAG AA).
+  Dev tools outside the app: `tools/termtest.js` (helper tests), `tools/splittest.js` + `tools/synctest.js` (split editor logic), `tools/langtest.js` + `tools/rendertest.js` (tokenizers, incremental render core) and `tools/contrast.js` (ANSI palette contrast, WCAG AA).
 
 ## Project layout
 
@@ -45,7 +46,9 @@ A minimal Tauri 2 code editor — the code is the hero, the chrome disappears.
 - `web/app.js` — state, keybindings, palette, panels and view wiring
 - `web/engine.js` — editor engine (vanilla, zero dependencies): shared buffers + one editor view per group
 - `web/groups.js` — pure split-tree model (leaf/branch tree, layout, drop zones, tab moves, session v3); tested by `tools/splittest.js`
-- `web/viewsync.js` — pure helpers that keep several views of one buffer in sync; tested by `tools/synctest.js`
+- `web/viewsync.js` — pure helpers that remap selections between views of one buffer; tested by `tools/synctest.js`
+- `web/lang.js` — tokenizers of all languages behind one per-line interface (`window.Lang`); tested by `tools/langtest.js`
+- `web/render.js` — pure render core: change log `Doc`, incremental `Lexer`, window geometry (`window.RenderCore`); tested by `tools/rendertest.js` (seeded fuzz against full re-lex)
 - `web/split.js` — group DOM, tab bars, resizers, tab drag, focus (`window.Split`)
 - `web/layout.css` — app shell grid, view switching, resizers, scrollbars
 - `web/components.css` — widgets: titlebar, rail, tree, tabs, editor, palette

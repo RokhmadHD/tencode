@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<html lang="en">
+<!-- comment
+     multi-line -->
+<head>
+  <style>
+    .card { color: #ff8800; margin: 0 1.5rem; }
+  </style>
+</head>
+<body class="a b">
+  <script>
+    const x = `t ${1 + 2}`; // hi
+  </script>
+  <p id=main>Hello</p>
+</body>
+</html>

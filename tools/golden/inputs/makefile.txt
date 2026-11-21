@@ -1,0 +1,8 @@
+CC := gcc
+.PHONY: all
+all: main.o util.o
+	$(CC) -o $@ $^
+ifeq ($(X),1)
+include foo.mk
+endif
+# comment

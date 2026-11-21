@@ -1,0 +1,9 @@
+package x;
+@Override
+public class A {
+  String s = """
+    text block
+  """;
+  /** doc */
+  int f(int a) { return a; }
+}

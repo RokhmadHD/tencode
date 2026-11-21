@@ -1,0 +1,12 @@
+# Python sample
+import os
+
+@dataclass
+class Point(Base):
+    x: int = 0
+
+    def show(self, name="p"):
+        print(f"{name}: {self.x!r} {{literal}}")
+        """Docstring
+        spans lines."""
+        return None  # done

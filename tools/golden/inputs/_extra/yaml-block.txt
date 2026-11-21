@@ -1,0 +1,8 @@
+a: |
+  text
+  more
+b: 1
+c: >-
+  folded
+
+d: 2

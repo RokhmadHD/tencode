@@ -1,3 +1,5 @@
+> Superseded in part by `.kiro/specs/incremental-render/design.md`: rendering, viewsync signatures and the large-file limits.
+
 # Design: Split editor (editor groups)
 
 Rujukan: `.agents/tasks/split-editor/brief.md`. Semua klaim di bawah diverifikasi terhadap kode di HEAD `b4ee8a0`

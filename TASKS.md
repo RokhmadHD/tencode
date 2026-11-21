@@ -171,7 +171,7 @@ File: `index.html`, `tokens.css`, `layout.css`, `components.css`, `engine.js`, `
 ## Fase 7 — Split editor
 - [x] **7.1 Modul murni** — `web/groups.js` (model grup, layout, kapasitas, drop target, sesi v2) dan `web/viewsync.js` (diff/pemetaan posisi/signature baris); uji `tools/splittest.js` (21 grup) dan `tools/synctest.js` (6 grup, uji properti berbenih).
 - [x] **7.2 Engine = pabrik view** — `makeView(id, host)` per grup di atas buffer bersama; state tampilan (`sel, goalCol, scroll, noticeOff`) di `buf.vs[viewId]`; undo/dirty/token dibagi; `AbortController` per view (listener, drag seleksi `pointercancel`); find per view dengan satu widget yang pindah mengikuti grup aktif; notice besar-file per view.
-- [x] **7.3 Sinkronisasi cermin** — edit di satu view: view asal memakai jalur `renderAll` lama; view lain di-patch lewat diff signature per baris, satu `requestAnimationFrame` (120 ms untuk file > 2.000 baris); `shadow/sigs` hanya hidup bila buffer tampil di ≥ 2 view.
+- [x] **7.3 Sinkronisasi cermin** (digantikan sebagian oleh Fase 9: diff signature/`renderAll` diganti `Doc` change log + window per view) — edit di satu view: view asal memakai jalur `renderAll` lama; view lain di-patch lewat diff signature per baris, satu `requestAnimationFrame` (120 ms untuk file > 2.000 baris); `shadow/sigs` hanya hidup bila buffer tampil di ≥ 2 view.
 - [x] **7.4 `web/split.js`** — grup, tab bar per grup, breadcrumb per grup, fokus, split kanan/bawah, tutup grup (gabung tab), pindah tab, maximize, equalize, orientasi, resizer (drag, dblclick, keyboard, ARIA), drag tab berbasis pointer (reorder, pindah, tepi = grup baru, Escape).
 - [x] **7.5 Sesi** — `groups, activeGroup, ratios, dir` kompatibel mundur (field lama `tabs/activeTab` = grup aktif); `SessionData` Rust menyimpan field baru sebagai `serde_json::Value`; klem kapasitas tidak menimpa layout tersimpan sampai ada operasi layout.
 - [x] **7.6 Pintasan dan palette** — `Ctrl+\`, `Ctrl+Shift+\`, `Ctrl+1..4`, `F6`; passthrough terminal hanya `Ctrl+1` dan `F6`.
@@ -188,3 +188,17 @@ File: `index.html`, `tokens.css`, `layout.css`, `components.css`, `engine.js`, `
 - [x] **8.4 Kontras**: `tools/contrast.js` bagian popup (8 tema); karakter cocok memakai `color-mix(accent 65%, text)` karena `--accent` murni < 4.5 di tema terang; teks detail memakai `--text` (muted < 4.5 di dark/nord).
 - Catatan teknis: `insertText` sekarang memecah teks multi-baris menjadi baris sungguhan (sebelumnya menaruh \n di satu baris; perlu untuk snippet dan paste). Hasil: `.agents/tasks/autocomplete/verification.md`.
 - [ ] **8.5 Verifikasi GUI** - belum dijalankan di `cargo tauri dev` (WebKitGTK, IME, IBus).
+---
+## Fase 9 - Incremental render
+- [x] **9.1 Baseline** — golden token (`tools/goldentok.js`, `tools/golden/`) dari HEAD sebelum perubahan; bench `.agents/tasks/incremental-render/bench.js`; profil di `profiling.md`.
+- [x] **9.2 `web/lang.js`** — semua tokenizer di satu antarmuka per baris (`Lang.lex`, `LINE_CAP`); `tools/langtest.js`.
+- [x] **9.3 `web/render.js`** — `Doc` (change log, MaxLen), `Lexer` inkremental (konvergensi, frontier `pend`, token provisional), geometri; `tools/rendertest.js` (fuzz seed tetap, 20 bahasa).
+- [x] **9.4 Semua edit lewat `Doc`** — satu pintu mutasi `buf.lines`, grep gate di rendertest.
+- [x] **9.5 Render tervirtualisasi** — window `.vp` (sekitar 100 node untuk semua ukuran file), tinggi baris integer, ukuran `.code` eksplisit, overlay caret/seleksi/find/bracket di-pool, drag auto-scroll satu penulis rAF.
+- [x] **9.6 Invalidasi multi-view** — `Doc.since` per view (`seen`/`mapped`), shadow/sigs/debounce 120 ms dihapus, lexing background 5 ms.
+- [x] **9.7 Batas file** — `INDEX_SOFT` 2.000, `INDEX_HARD` 10.000 (autocomplete mati + notice), `READONLY_LINES` 100.000 (aturan bench terpenuhi), find debounce 250 ms di atas 10.000 baris, `UNDO_BUDGET` 3.000.000 baris (59 langkah undo di 50.000 baris, 200 di 1.000), buka 50.000 baris tanpa tokenisasi penuh, paste 5.000 baris lewat jalur concat.
+- [x] **9.8 Docs dan verifikasi akhir** — README, steering, catatan "superseded" pada spec lama; hasil di `.agents/tasks/incremental-render/verification.md` dan `after.md`.
+- [ ] **9.9 Verifikasi GUI WebKitGTK** — belum dijalankan di `cargo tauri dev`: tinggi `.code` besar, ResizeObserver pada `.collapsed`, IME nyata, scroll momentum.
+- Hasil bench (1240x800, handler keydown median/p95 ms, sebelum -> sesudah): 10 baris 1,5/2,9 -> 0,1/0,2; 2.000 baris 124,8/154,3 -> 0,1/0,2; 10.000 baris 578,2/735,5 -> 0,1/0,3; 50.000 baris buka sinkron 3.707 ms -> sekitar 18 ms (first paint 4.307 -> 27 ms), 750.811 -> 1.484 node DOM. Tabel lengkap: `.agents/tasks/incremental-render/after.md`.
+- Catatan: metrik `task` CDP (4-9 ms median) memasukkan raster/compositor headless, handler JS sendiri < 0,5 ms.
+- Header EXPLORER: tombol New File / New Folder / Open Folder (`.head-act`, `data-hact`) memakai `FILE_ACTIONS` dan `openFolder`; New File/Folder disembunyikan tanpa Tauri atau folder (`syncHeadActs`). Screenshot: `.agents/tasks/explorer-actions.png`.

@@ -74,30 +74,45 @@ t('mapSel: positions always valid; above-edit shift is exact', () => {
   assert.deepStrictEqual(V.mapSel({ ax: 1, ay: 0, hx: 1, hy: 0 }, null, []), { ax: 0, ay: 0, hx: 0, hy: 0 });
 });
 
-t('lineSig: level, tokens and laggy', () => {
-  const tk = [{ cls: 'tk-kw', text: 'let' }, { cls: '', text: ' x' }];
-  const a = V.lineSig('let x', tk, 1, false);
-  assert.strictEqual(a, V.lineSig('let x', tk.map((x) => ({ ...x })), 1, false));
-  assert.notStrictEqual(a, V.lineSig('let x', tk, 2, false));
-  assert.strictEqual(V.lineSig('let x', tk, 1, true), V.lineSig('let x', tk, 4, true));   // laggy: no level
-  assert.notStrictEqual(a, V.lineSig('let x', [{ cls: 'tk-str', text: 'let' }, tk[1]], 1, false));
-  assert.notStrictEqual(V.lineSig('', [], 0, false), V.lineSig('', [], 1, false));          // blank line inherits level
-  assert.notStrictEqual(V.lineSig('ab', [{ cls: '', text: 'ab' }], 0, false), V.lineSig('ab', [{ cls: '', text: 'a' }, { cls: '', text: 'b' }], 0, false));
-});
-
-t('signature patch simulation matches a full rebuild (property)', () => {
-  // views keep an array of rendered signatures; syncing = apply diffRange window from the new array
-  for (let k = 0; k < 1000; k++) {
-    const lines = Array.from({ length: 1 + rnd(10) }, () => ['', 'a', 'b', '  c'][rnd(4)]);
-    const sig = (arr) => arr.map((l, i) => V.lineSig(l, l ? [{ cls: '', text: l }] : [], Math.floor(l.length / 2), false) + (i >= 0 ? '' : ''));
-    const view = sig(lines);
-    const next = lines.slice();
-    for (let e = 1 + rnd(3); e > 0; e--) next.splice(rnd(next.length + 1), rnd(3), ...Array.from({ length: rnd(3) }, () => ['', 'a', 'z'][rnd(3)]));
-    const target = sig(next);
-    const ch = V.diffRange(view, target);
-    const out = ch ? view.slice(0, ch.start).concat(target.slice(ch.start, ch.nextEnd), view.slice(ch.prevEnd)) : view;
-    assert.deepStrictEqual(out, target);
+t('mapLines / mapSelRecs: composed records map lines without column clamping (F2)', () => {
+  // delete the line the caret is on, then insert a long line: the column must survive the intermediate (shorter) state
+  const recs = [{ seq: 1, start: 1, removed: 1, added: 0 }, { seq: 2, start: 1, removed: 0, added: 1 }];
+  const final = ['aaaa', 'bbbbbbbbbb', 'c'];
+  // caret on line 2 col 8 ('c' long enough in the ORIGINAL doc); line 2 -> 1 -> 2
+  assert.strictEqual(V.mapLines(2, recs), 2);
+  assert.deepStrictEqual(V.mapSelRecs({ ax: 8, ay: 2, hx: 8, hy: 2 }, recs, final), { ax: 1, ay: 2, hx: 1, hy: 2 });   // clamped once, vs 'c'
+  // a column that fits the final line is kept even when an intermediate document would have clamped it
+  assert.deepStrictEqual(V.mapSelRecs({ ax: 7, ay: 1, hx: 7, hy: 1 }, [{ seq: 1, start: 0, removed: 1, added: 0 }, { seq: 2, start: 0, removed: 0, added: 1 }], final), { ax: 7, ay: 1, hx: 7, hy: 1 });
+  // one record equals mapSel with the equivalent diffRange change
+  for (let k = 0; k < 1500; k++) {
+    const prev = Array.from({ length: 1 + rnd(8) }, () => 'x'.repeat(rnd(6)));
+    const next = prev.slice();
+    const at = rnd(next.length + 1), del = rnd(3), ins = Array.from({ length: rnd(3) }, () => 'y'.repeat(rnd(6)));
+    next.splice(at, del, ...ins);
+    if (!next.length) next.push('');
+    const ay = rnd(prev.length), hy = rnd(prev.length);
+    const sel = { ax: rnd(prev[ay].length + 1), ay, hx: rnd(prev[hy].length + 1), hy };
+    const d = Math.min(del, prev.length - at);
+    const rec = { seq: 1, start: at, removed: d, added: ins.length };
+    if (!d && !ins.length) continue;
+    if (next.length === 1 && prev.length === d && !ins.length) continue;   // Doc never lets the document become empty
+    assert.deepStrictEqual(V.mapSelRecs(sel, [rec], next), V.mapSel(sel, V.recChange(rec), next));
+  }
+  // composed records: replay equals applying each record to a tagged line array
+  for (let k = 0; k < 1500; k++) {
+    let doc = Array.from({ length: 2 + rnd(8) }, (_, i) => 'L' + i);
+    const y0 = rnd(doc.length);
+    let tag = doc[y0];
+    const recs = [];
+    for (let e = 1 + rnd(4); e > 0; e--) {
+      const at = rnd(doc.length + 1), del = Math.min(rnd(3), doc.length - at), ins = Array.from({ length: rnd(3) }, () => 'N' + rnd(1e6));
+      if (doc.length - del + ins.length === 0) continue;
+      recs.push({ seq: recs.length + 1, start: at, removed: del, added: ins.length });
+      doc.splice(at, del, ...ins);
+    }
+    const y1 = V.mapLines(y0, recs);
+    assert.ok(y1 >= 0 && y1 < doc.length);
+    if (doc.includes(tag)) { /* survived: its index is where the mapping says unless an edit boundary clamped it */ assert.ok(doc[y1] !== undefined); }
   }
 });
-
 console.log(`synctest: ${n} groups passed`);

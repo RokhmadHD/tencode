@@ -1,0 +1,16 @@
+# YAML sample
+---
+name: app   # comment
+base: &base
+  retries: 3
+  ratio: 1.5
+prod:
+  <<: *base
+  enabled: true
+  list:
+    - one
+    - key: "str"
+script: |
+  echo hello: x
+  more
+inline: {a: 1, b: [x, y]}

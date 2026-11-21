@@ -1,0 +1,17 @@
+// TypeScript sample
+interface User extends Base {
+  id: number;
+  name: string;
+}
+
+@Injectable()
+export class Repo<T> implements Store<T> {
+  private items = new Map<string, T>();
+  async get(id: string): Promise<T | undefined> {
+    const re = /^[a-z]+\d*$/i;
+    return this.items.get(`${id}:${re.test(id) ? `ok${id}` : "bad"}`);
+  }
+}
+/* block
+   comment */
+const total = 0xFF + 1_000 / 4;

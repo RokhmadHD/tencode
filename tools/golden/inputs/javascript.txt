@@ -1,0 +1,7 @@
+const a = `x ${b + `in ${c}`} y`;
+/* open
+ close */ let r = /ab[/]c/gi.test(s);
+function f(x) { return x / 2; } // c
+class A extends B { static m() {} }
+const t = `multi
+line ${ {a:1}.a } end`;
