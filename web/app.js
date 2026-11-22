@@ -1872,8 +1872,8 @@ async function showConflictNotice(path, opts = {}) {
     try {
       if (deleted) {
         // File deleted: close tab, buffer released
-        window.Split?.closeUnder(path);
         window.Engine?.closeUnder(path);
+        window.Split?.closeUnder(path);
       } else {
         // Force reload dirty: close + reopen
         const scroll = window.Engine?.snapshotScroll();
@@ -1910,8 +1910,8 @@ async function fullRescan() {
     } catch {
       // File might be deleted
       if (!window.Engine?.isDirty(id)) {
-        window.Split?.closeUnder(id);
         window.Engine?.closeUnder(id);
+        window.Split?.closeUnder(id);
       }
     }
   }
