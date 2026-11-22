@@ -1,6 +1,8 @@
 # TenCode — Task List
 
 Status (2026-11-17): **Semua fase selesai; `cargo tauri dev` jalan di PC.**
+Status (2026-11-22): checkbox spec direkonsiliasi dengan bukti kode + uji otomatis.
+Sisa kerja = verifikasi GUI nyata + build rilis → **`.kiro/specs/v1-release/`**.
 Catatan 4.2: fix compile = hapus `pub` dari fungsi `#[tauri::command]`; RAM tinggi karena
 `frontendDist: "../"` menyematkan `target/` → frontend dipindah ke `web/`, `frontendDist: "../web"`.
 Backspace pair-delete (`""`, `()`, `[]`, `{}`) diperbaiki di `web/engine.js`.
@@ -109,8 +111,8 @@ File: `index.html`, `tokens.css`, `layout.css`, `components.css`, `engine.js`, `
       Color Theme (8 radio, titik aksen via `data-pv`), Font Size (+/−/reset lewat `setFontSize`, 11–18px,
       dipakai juga oleh stepper Settings; belum tersimpan antar sesi). Chip dari tabel `KB`. Tutup:
       Esc/Tab/klik luar/blur/resize/pilih item; fokus kembali ke gear. Gear hanya `.active` bila layar
-      Settings terbuka; saat menu terbuka memakai `.menu-open`. Item "Keyboard Shortcuts" dilewati
-      (belum ada daftar shortcut di Settings). Belum diverifikasi di browser.
+      Settings terbuka; saat menu terbuka memakai `.menu-open`. Daftar shortcut kini ada di layar
+      Settings (bagian "Keyboard shortcuts", dibangun dari tabel `KB`, hanya baca). Belum diverifikasi di browser.
 - [x] **5.7 Zoom UI + font editor** — Ctrl+=/Ctrl++/Ctrl+NumpadAdd zoom in, Ctrl+-/NumpadSubtract
       zoom out, Ctrl+0/Numpad0 reset; langkah 70–200% (`ZOOM_STEPS`), tersimpan di `tencode-zoom`
       (nilai tidak valid jatuh ke 100). Listener keydown fase capture di window (`stopImmediatePropagation`,

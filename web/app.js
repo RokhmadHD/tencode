@@ -89,6 +89,68 @@ const KB = {
   },
 };
 
+/* Settings > Keyboard shortcuts. Built from KB so the list can never drift from
+   the real bindings; labels only, nothing is rebindable. */
+const SHORTCUT_GROUPS = [
+  ['General', [
+    ['palette', 'Command palette'], ['paletteSP', 'Command palette (alternate)'],
+    ['files', 'Quick open file'], ['search', 'Search project'],
+    ['settings', 'Settings'], ['sidebar', 'Toggle sidebar'], ['zen', 'Zen mode'],
+  ]],
+  ['File', [
+    ['new', 'New file'], ['open', 'Open folder'], ['save', 'Save'], ['close', 'Close tab'],
+  ]],
+  ['Edit', [
+    ['find', 'Find in file'], ['replace', 'Replace in file'], ['comment', 'Toggle comment'],
+    ['dupUp', 'Duplicate line up'], ['dupDown', 'Duplicate line down'],
+    ['moveUp', 'Move line up'], ['moveDown', 'Move line down'],
+    ['delLine', 'Delete line'], ['lineBelow', 'Insert line below'], ['lineAbove', 'Insert line above'],
+    ['selLine', 'Select line'],
+  ]],
+  ['View', [
+    ['zoomIn', 'Zoom in'], ['zoomOut', 'Zoom out'], ['zoomReset', 'Reset zoom'],
+  ]],
+  ['Editor groups', [
+    ['splitRight', 'Split editor right'], ['moveTab', 'Move tab to next group'],
+    ['focusNext', 'Focus next group'], ['focusPrev', 'Focus previous group'],
+    ['focusDir', 'Focus group by direction'],
+    ['focusG1', 'Focus group 1'], ['focusG2', 'Focus group 2'],
+    ['focusG3', 'Focus group 3'], ['focusG4', 'Focus group 4'],
+  ]],
+  ['Terminal', [
+    ['terminal', 'Toggle terminal panel'], ['newTerm', 'New terminal'],
+  ]],
+];
+
+let kbPlatform = null;   // last platform rendered into the settings list
+
+function renderShortcuts() {
+  const host = $('#set-keys');
+  if (!host) return;
+  const kb = KB[state.platform] || KB.linux;
+  const frag = document.createDocumentFragment();
+  SHORTCUT_GROUPS.forEach(([title, items]) => {
+    const h = document.createElement('div');
+    h.className = 'set-keys-title';
+    h.textContent = title;
+    frag.appendChild(h);
+    items.forEach(([key, label]) => {
+      if (!kb[key]) return;
+      const row = document.createElement('div');
+      row.className = 'set-key';
+      const name = document.createElement('span');
+      name.className = 'set-key-name';
+      name.textContent = label;
+      const chip = document.createElement('kbd');
+      chip.className = 'kbd';
+      chip.textContent = kb[key];
+      row.append(name, chip);
+      frag.appendChild(row);
+    });
+  });
+  host.replaceChildren(frag);
+}
+
 /* --------------------------------------------------------------- render */
 
 function apply() {
@@ -126,6 +188,8 @@ function apply() {
 
   // platform-aware shortcut chips
   $$('[data-kb]').forEach((k) => { k.textContent = KB[state.platform][k.dataset.kb]; });
+  // settings shortcut list is rebuilt only when the platform actually changes
+  if (kbPlatform !== state.platform) { kbPlatform = state.platform; renderShortcuts(); }
 
   // theme cards
   $$('.theme-card').forEach((c) => c.classList.toggle('current', c.dataset.themeSet === state.theme));
