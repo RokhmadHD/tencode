@@ -12,7 +12,7 @@ di `docs/verification/`. Rujukan: `requirements.md`, `design.md`.
 ## V1. Otomatis (gerbang, tanpa GUI)
 
 - [x] V1.1 `node --check` semua `web/*.js` + `tools/*.js` (daftar lengkap di `AGENTS.md`).
-- [x] V1.2 `node tools/splittest.js` (39 grup), `synctest.js` (6), `termtest.js` (8), `contrast.js` (8 tema × 16 warna ≥ 4.5).
+- [x] V1.2 `node tools/splittest.js` (39 grup), `synctest.js` (6), `termtest.js` (8), `contrast.js` (8 tema x 16 warna >= 4.5), `shortcutstest.js` (36 entri vs tabel `KB`).
 - [x] V1.3 `cargo test --lib -j4` (file ops + terminal PTY) dan `cargo check -j4` bersih tanpa warning baru.
 - [x] V1.4 Grep statis: tidak ada `pub` pada `#[tauri::command]`, tidak ada hex warna di `components.css`/`terminal.js`, tidak ada `unwrap(`/`expect(` di jalur command terminal.
 - [x] V1.5 Catat hasil V1 di `docs/verification/static.md` (tabel PASS/FAIL + jumlah uji).

@@ -36,7 +36,7 @@ Kalau spec dan kode berbeda, kode yang sudah jalan menang; catat di `tasks.md`.
 
 ```sh
 node --check web/engine.js web/app.js web/terminal.js web/split.js web/groups.js
-node tools/splittest.js && node tools/synctest.js && node tools/termtest.js
+node tools/splittest.js && node tools/synctest.js && node tools/termtest.js && node tools/shortcutstest.js
 cd src-tauri && cargo check          # bila rustc ada
 ```
 

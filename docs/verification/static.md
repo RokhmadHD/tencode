@@ -21,6 +21,7 @@ Dijalankan 2026-11-22 di laptop pengembangan. GUI nyata **belum** (lihat `SUMMAR
 | V1.2 | `node tools/synctest.js` | PASS — 6 groups |
 | V1.2 | `node tools/termtest.js` | PASS — 8 groups |
 | V1.2 | `node tools/contrast.js` | PASS — `OK: all pairs >= 4.5 (* = exempt black on dark)`, 8 tema |
+| V1.2 | `node tools/shortcutstest.js` | PASS — 36 entri, 6 grup, 36 kunci KB, kedua platform |
 | V1.3 | `cargo test --lib -j4` | PASS — 39 passed, 0 failed (file ops, sesi v1/v2/v3, PTY) |
 | V1.3 | `cargo check -j4` | PASS — `Finished dev profile`, 0 warning |
 | V1.4 | `grep -c 'pub fn'` sebelum `#[tauri::command]` | PASS — 0 |
