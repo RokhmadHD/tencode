@@ -2,6 +2,8 @@
 
 A minimal Tauri 2 code editor — the code is the hero, the chrome disappears.
 
+![TenCode editor](docs/assets/screenshot.png)
+
 ## Features
 
 - Three themes (design tokens, switched live from the settings popover)
