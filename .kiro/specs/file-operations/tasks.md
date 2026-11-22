@@ -1,4 +1,7 @@
 # Tasks: Operasi file di tree
+
+> **Status 2026-11-22 (rekonsiliasi):** 1–21 dan 23 selesai (kode + 16 unit test Rust + uji stub).
+> **Sisa: 22** (uji manual `cargo tauri dev`) — dipindah ke `.kiro/specs/v1-release/tasks.md` (V2).
 ## Backend (`src-tauri/`)
 - [x] 1. `Cargo.toml`: tambah `trash = "5.3"`; jangan ubah profil dev. Jalankan `cargo check` dan perhatikan RAM. (Req 6.5 sudah diubah)
 - [x] 2. `lib.rs`: `WorkspaceRoot` state + `.manage()`; `state_root`; `set_root`; `open_folder` mengisi root dan mengembalikan path kanonik. (Req 6.3)
