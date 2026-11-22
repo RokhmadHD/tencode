@@ -227,7 +227,16 @@ function showView(v) {
 }
 
 function toggleSidebar() { state.sidebarOpen = !state.sidebarOpen; apply(); }
-function toggleZen() { state.zen = !state.zen; apply(); }
+function toggleZen() {
+  const wasZen = state.zen;
+  state.zen = !state.zen;
+  apply();
+  // File watcher: rescan on exit from Zen
+  if (wasZen && !state.zen && zenPending) {
+    zenPending = false;
+    fullRescan();
+  }
+}
 function togglePanel() { state.panelOpen = !state.panelOpen; apply(); }
 
 /* ----------------------------------------------------------------- tabs */
@@ -549,6 +558,8 @@ async function openFolder() {
   let root;
   try { root = await invoke('open_folder'); } catch { return; }
   if (!root) return;                             // dialog cancelled
+  // Stop old watcher before switching root
+  await stopWatcher();
   wsRoot = root;                                 // canonical path; the backend already mounted it
   closeInput?.();
   state.selPath = null;
@@ -567,6 +578,8 @@ async function openFolder() {
   treeCache.set(wsRoot, entries);
   renderTree();
   refreshGit();
+  // Start watcher for new root
+  await startWatcher();
   setScreen('editor');
   scheduleSessionSave();
 }
@@ -1501,13 +1514,19 @@ palResults.addEventListener('pointermove', (e) => {
 $('#tb-palette').addEventListener('click', () => openPalette('commands'));
 
 /* =========================================================== search === */
+// Search & replace in project (Fase 13). Tauri: search_project(root, query, opts) →
+// { matches: [{ path, line, col, len, text }], truncated } and project_replace(root, query,
+// replacement, opts, skipPaths) → { filesChanged, replacements, changedPaths, skipped }.
+// col/len are UTF-16 code units — highlight straight from the backend. Browser: mock data,
+// literal search only.
 
 const sInput = $('#search-input');
-let optCase = false;
+const searchOpts = { caseSensitive: false, wholeWord: false, regex: false };
 let searchTimer = null;
 let searchSeq = 0;          // guards against out-of-order async results
+let srStats = { total: 0, files: 0, truncated: false };   // what Replace All confirms against
 
-// mock provider — in Tauri this comes from invoke('search_project', { query })
+// mock provider — in Tauri this comes from invoke('search_project', { opts })
 const SEARCH_DATA = [
   { file: 'src/main.rs', icon: 'i-file', lines: [
     { n: 4, t: '/// Single source of truth for one editor session.' },
@@ -1533,30 +1552,45 @@ function markText(text, positions, len) {
   return out + esc(text.slice(last));
 }
 
-// every occurrence of the query in one line, honoring the case toggle
+// every literal occurrence of the query in one line, honoring the case toggle (mock only)
 function findPositions(text, q) {
-  const hay = optCase ? text : text.toLowerCase();
-  const needle = optCase ? q : q.toLowerCase();
+  const hay = searchOpts.caseSensitive ? text : text.toLowerCase();
+  const needle = searchOpts.caseSensitive ? q : q.toLowerCase();
   const pos = [];
   let idx = hay.indexOf(needle);
   while (idx >= 0) { pos.push(idx); idx = hay.indexOf(needle, idx + needle.length); }
   return pos;
 }
 
+function setSummary(text, isError = false) {
+  const summary = $('#sr-summary');
+  summary.textContent = text;
+  summary.classList.toggle('sr-error', isError);
+}
+
+function srGroupEl(file, icon, count) {
+  return el(`<div class="sr-group"><div class="sr-file" role="button"><svg class="icon chev"><use href="#i-chevron"/></svg><svg class="icon ficon"><use href="#${icon}"/></svg><span class="nname">${esc(file)}</span><span class="cnt">${count}</span></div></div>`);
+}
+
+function srRowEl({ key, line, col, html }) {
+  return el(`<div class="sr-row" data-key="${esc(key)}" data-ln="${line}" data-col="${col}"><span class="sr-ln">${line}</span><span class="sr-text">${html}</span></div>`);
+}
+
 function renderSearch() {
   const q = sInput.value;
   const out = $('#search-results');
-  const summary = $('#sr-summary');
   out.innerHTML = '';
 
   if (!q) {
     let total = 0;
     SEARCH_DATA.forEach((g) => {
       total += g.lines.length;
-      out.appendChild(el(`<div class="sr-file"><svg class="icon chev"><use href="#i-chevron"/></svg><svg class="icon ficon"><use href="#${g.icon}"/></svg><span class="nname">${g.file}</span><span class="cnt">${g.lines.length}</span></div>`));
-      g.lines.forEach((l) => out.appendChild(el(`<div class="sr-row" data-tab="${TAB_FOR_PATH[g.file] || ''}" data-ln="${l.n}"><span class="sr-ln">${l.n}</span><span class="sr-text">${esc(l.t)}</span></div>`)));
+      const grp = srGroupEl(g.file, g.icon, g.lines.length);
+      g.lines.forEach((l) => grp.appendChild(srRowEl({ key: TAB_FOR_PATH[g.file] || '', line: l.n, col: 0, html: esc(l.t) })));
+      out.appendChild(grp);
     });
-    summary.textContent = `${total} results in ${SEARCH_DATA.length} files`;
+    srStats = { total, files: SEARCH_DATA.length, truncated: false };
+    setSummary(`${total} results in ${SEARCH_DATA.length} files`);
     return;
   }
 
@@ -1572,63 +1606,390 @@ function renderSearch() {
   });
 
   groups.forEach((g) => {
-    out.appendChild(el(`<div class="sr-file"><svg class="icon chev"><use href="#i-chevron"/></svg><svg class="icon ficon"><use href="#${g.icon}"/></svg><span class="nname">${g.file}</span><span class="cnt">${g.rows.length}</span></div>`));
-    g.rows.forEach((r) => out.appendChild(el(`<div class="sr-row" data-tab="${TAB_FOR_PATH[g.file] || ''}" data-ln="${r.n}"><span class="sr-ln">${r.n}</span><span class="sr-text">${r.html}</span></div>`)));
+    const grp = srGroupEl(g.file, g.icon, g.rows.length);
+    g.rows.forEach((r) => grp.appendChild(srRowEl({ key: TAB_FOR_PATH[g.file] || '', line: r.n, col: 0, html: r.html })));
+    out.appendChild(grp);
   });
-  summary.textContent = `${total} results in ${groups.length} files`;
+  srStats = { total, files: groups.length, truncated: false };
+  setSummary(`${total} results in ${groups.length} files`);
 }
 
-// Tauri: backend search grouped per file, rendered like the mock
+// Tauri: backend search grouped per file, highlighted from backend col/len
 async function runTauriSearch() {
   const seq = ++searchSeq;
   const q = sInput.value;
   const out = $('#search-results');
-  const summary = $('#sr-summary');
-  if (!wsRoot || !q) { out.innerHTML = ''; summary.textContent = '0 results in 0 files'; return; }
-  let hits;
-  try { hits = await invoke('search_project', { root: wsRoot, query: q, caseSensitive: optCase }); }
-  catch { return; }
+  if (!wsRoot || !q) { out.innerHTML = ''; srStats = { total: 0, files: 0, truncated: false }; setSummary('0 results in 0 files'); return; }
+  let report;
+  try { report = await invoke('search_project', { root: wsRoot, query: q, opts: { ...searchOpts } }); }
+  catch (err) { setSummary(`Search: ${String(err)}`, true); return; }
   if (seq !== searchSeq) return;                 // a newer query superseded this one
 
   const groups = [];
   const byPath = new Map();
-  hits.forEach((h) => {
+  report.matches.forEach((h) => {
     if (!byPath.has(h.path)) {
-      const g = { path: h.path, icon: iconFor(h.path.slice(h.path.lastIndexOf('/') + 1)), rows: [] };
+      const g = { path: h.path, icon: iconFor(h.path.slice(h.path.lastIndexOf('/') + 1)), grp: null };
+      g.grp = srGroupEl(h.path, g.icon, 0);
       byPath.set(h.path, g);
       groups.push(g);
     }
-    const pos = findPositions(h.text, q);
-    byPath.get(h.path).rows.push({ n: h.line, html: pos.length ? markText(h.text, pos, q.length) : esc(h.text) });
+    const g = byPath.get(h.path);
+    g.grp.appendChild(srRowEl({ key: h.path, line: h.line, col: h.col, html: markText(h.text, [h.col], h.len) }));
+    g.grp.querySelector('.cnt').textContent = g.grp.querySelectorAll('.sr-row').length;
   });
 
   out.innerHTML = '';
-  groups.forEach((g) => {
-    out.appendChild(el(`<div class="sr-file"><svg class="icon chev"><use href="#i-chevron"/></svg><svg class="icon ficon"><use href="#${g.icon}"/></svg><span class="nname">${esc(g.path)}</span><span class="cnt">${g.rows.length}</span></div>`));
-    g.rows.forEach((r) => out.appendChild(el(`<div class="sr-row" data-tab="${esc(g.path)}" data-ln="${r.n}"><span class="sr-ln">${r.n}</span><span class="sr-text">${r.html}</span></div>`)));
-  });
-  summary.textContent = `${hits.length} results in ${groups.length} files`;
+  groups.forEach((g) => out.appendChild(g.grp));
+  srStats = { total: report.matches.length, files: groups.length, truncated: report.truncated };
+  setSummary(`${report.matches.length} results in ${groups.length} files${report.truncated ? ' (more — cap reached)' : ''}`);
 }
 
-sInput.addEventListener('input', () => {
-  if (!TAURI) { renderSearch(); return; }
+function runSearch() {
   clearTimeout(searchTimer);
+  if (!TAURI) { renderSearch(); return; }
   searchTimer = setTimeout(runTauriSearch, 250);
+}
+
+function runSearchNow() {
+  clearTimeout(searchTimer);
+  if (!TAURI) { renderSearch(); return; }
+  runTauriSearch();
+}
+
+function openRow(row) {
+  const key = row.dataset.key;
+  const line = Number(row.dataset.ln);
+  const col = Number(row.dataset.col || 0);
+  if (!key) return;
+  if (TAURI) { openPath(key, line, col); return; }
+  activateTab(key);
+  window.Engine?.reveal(line, col);
+}
+
+async function runReplaceAll() {
+  const q = sInput.value;
+  const rep = $('#search-replace').value;
+  if (!q) return;
+  if (!TAURI) { mockReplaceAll(q, rep); return; }
+  if (!wsRoot) { showNotice('Open a folder first'); return; }
+  const { total, files, truncated } = srStats;
+  if (!total) { showNotice('No matches to replace'); return; }
+  const scope = truncated ? ' (results truncated — more files may be affected)' : '';
+  if (!confirm(`Replace ${total} occurrence(s) in ${files} file(s)${scope}?`)) return;
+
+  const dirty = window.Engine ? Engine.dirtyIds() : [];
+  let report;
+  try {
+    report = await invoke('project_replace', { root: wsRoot, query: q, replacement: rep, opts: { ...searchOpts }, skipPaths: dirty });
+  } catch (err) { setSummary(`Replace: ${String(err)}`, true); return; }
+
+  // clean open buffers must follow the disk (reload is a no-op for dirty/missing ones)
+  for (const path of report.changedPaths) {
+    if (!hasTab(path) || dirty.includes(path)) continue;
+    try {
+      const text = await invoke('read_file', { path });
+      Engine.reload(path, text);
+    } catch { /* keep the old buffer; the next save would overwrite the change */ }
+  }
+
+  runSearchNow();
+  const parts = [`Replaced ${report.replacements} in ${report.filesChanged} file(s)`];
+  const skips = report.skipped.slice(0, 3).map((s) =>
+    `${s.path.slice(s.path.lastIndexOf('/') + 1)} (${s.reason === 'dirty' ? 'unsaved' : s.reason})`);
+  if (report.skipped.length > 3) skips.push('…');
+  if (skips.length) parts.push(`skipped: ${skips.join(', ')}`);
+  showNotice(parts.join('; '));
+}
+
+// mock replace mutates the in-memory sample so the UI flow can be previewed
+function mockReplaceAll(q, rep) {
+  const escRe = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  let total = 0, files = 0;
+  SEARCH_DATA.forEach((g) => {
+    let touched = 0;
+    g.lines.forEach((l) => {
+      const n = findPositions(l.t, q).length;
+      if (!n) return;
+      total += n;
+      touched++;
+      l.t = searchOpts.caseSensitive
+        ? l.t.split(q).join(rep)
+        : l.t.replace(new RegExp(escRe, 'gi'), () => rep);
+    });
+    if (touched) files++;
+  });
+  renderSearch();
+  showNotice(`Replaced ${total} in ${files} file(s) (mock)`);
+}
+
+sInput.addEventListener('input', runSearch);
+sInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.ctrlKey && !e.altKey) { e.preventDefault(); runSearchNow(); }
+  if (e.ctrlKey && e.altKey && e.key === 'Enter') { e.preventDefault(); runReplaceAll(); }
 });
+$('#search-replace').addEventListener('keydown', (e) => {
+  if (e.ctrlKey && e.altKey && e.key === 'Enter') { e.preventDefault(); runReplaceAll(); }
+});
+$('#search-replace-all').addEventListener('click', runReplaceAll);
 $('#search-results').addEventListener('click', (e) => {
   const row = e.target.closest('.sr-row');
-  if (!row || !row.dataset.tab) return;
-  if (TAURI) { openPath(row.dataset.tab, Number(row.dataset.ln)); return; }
-  activateTab(row.dataset.tab);
-  window.Engine?.reveal(Number(row.dataset.ln), 0);
+  if (row) { openRow(row); return; }
+  const file = e.target.closest('.sr-file');
+  if (file) file.closest('.sr-group').classList.toggle('closed');
 });
-$('#opt-case').addEventListener('click', (e) => {
-  optCase = !optCase;
-  e.currentTarget.classList.toggle('on', optCase);
-  if (TAURI) runTauriSearch(); else renderSearch();
+['#opt-case', '#opt-word', '#opt-regex'].forEach((sel, i) => {
+  const key = ['caseSensitive', 'wholeWord', 'regex'][i];
+  $(sel).addEventListener('click', (e) => {
+    searchOpts[key] = !searchOpts[key];
+    e.currentTarget.classList.toggle('on', searchOpts[key]);
+    runSearchNow();
+  });
 });
 $('#search-replace-toggle').addEventListener('click', () =>
   $('.side-view[data-sv="search"]').classList.toggle('show-replace'));
+
+/* ============================================= tauri: file watcher === */
+
+// Self-write suppression: paths written by the editor, suppressed for 500 ms
+const SUPPRESS_WINDOW_MS = 500;
+let suppressMap = new Map();  // path -> timestamp of last internal write
+let watchReady = false;
+let zenPending = false;
+
+// Record timestamp BEFORE invoke to suppress self-writes
+function suppressWatch(paths) {
+  const now = Date.now();
+  for (const p of paths) suppressMap.set(p, now);
+  // Clean old entries
+  for (const [p, ts] of suppressMap) {
+    if (now - ts > SUPPRESS_WINDOW_MS) suppressMap.delete(p);
+  }
+}
+// Expose globally for engine.js
+window.suppressWatch = suppressWatch;
+
+function isSelfWrite(path) {
+  const ts = suppressMap.get(path);
+  return ts && (Date.now() - ts < SUPPRESS_WINDOW_MS);
+}
+
+// Process a batch of filesystem events
+async function onWatchBatch(batch) {
+  if (!watchReady || !TAURI) return;
+  const { events, overflow } = batch;
+
+  // Overflow: full rescan instead of individual events
+  if (overflow) {
+    await fullRescan();
+    return;
+  }
+
+  // Filter self-writes
+  const external = events.filter((e) => !isSelfWrite(e.path));
+  if (external.length === 0) return;
+
+  // Group by kind
+  const modified = external.filter((e) => e.kind === 'modify' || e.kind === 'create');
+  const removed = external.filter((e) => e.kind === 'remove');
+
+  // Process modifications
+  const conflictPaths = [];
+  for (const e of modified) {
+    const result = await processModified(e.path);
+    if (result === 'conflict') conflictPaths.push(e.path);
+  }
+
+  // Process removals
+  for (const e of removed) {
+    await processRemoved(e.path);
+  }
+
+  // Show conflict dialog for dirty buffers
+  if (conflictPaths.length > 0) {
+    await showConflictNotices(conflictPaths);
+  }
+
+  // Refresh tree and git (batched)
+  await refreshTreeAndGit(external);
+}
+
+// Reload clean buffer, return 'conflict' for dirty
+async function processModified(path) {
+  if (!window.Split?.hasTab(path)) return 'none';
+
+  // Check if dirty
+  if (window.Engine?.isDirty(path)) {
+    return 'conflict';
+  }
+
+  // Reload clean buffer
+  try {
+    const text = await invoke('read_file', { path });
+    const result = window.Engine?.reload(path, text);
+    return result === 'reloaded' ? 'reloaded' : 'none';
+  } catch (e) {
+    console.warn('Failed to reload', path, e);
+    return 'error';
+  }
+}
+
+// Close clean tab, prompt for dirty
+async function processRemoved(path) {
+  if (!window.Split?.hasTab(path)) return;
+
+  // Clean buffer: close tab
+  if (!window.Engine?.isDirty(path)) {
+    window.Engine?.closeUnder(path);
+    window.Split?.closeUnder(path);
+    return;
+  }
+
+  // Dirty buffer: show conflict
+  await showConflictNotice(path, { deleted: true });
+}
+
+// Show conflict notices for multiple paths
+async function showConflictNotices(paths) {
+  for (const path of paths) {
+    await showConflictNotice(path);
+  }
+}
+
+// Show conflict dialog (Reload/Keep)
+async function showConflictNotice(path, opts = {}) {
+  const name = path.slice(path.lastIndexOf('/') + 1);
+  const deleted = opts.deleted;
+
+  const msg = deleted
+    ? `${name} was deleted. Keep unsaved changes?`
+    : `${name} changed on disk. Reload or keep your changes?`;
+
+  const action = window.confirm(msg + '\n\nOK = Reload from disk\nCancel = Keep your changes');
+
+  if (action) {
+    // Reload: close dirty buffer, reopen fresh
+    try {
+      if (deleted) {
+        // File deleted: close tab, buffer released
+        window.Split?.closeUnder(path);
+        window.Engine?.closeUnder(path);
+      } else {
+        // Force reload dirty: close + reopen
+        const scroll = window.Engine?.snapshotScroll();
+        window.Engine?.closeUnder(path);
+        window.Split?.closeUnder(path);
+        const text = await invoke('read_file', { path });
+        const lang = window.Engine?.detectLang ? window.Engine.detectLang(name) : 'plain';
+        window.Engine?.open(path, name, lang, text);
+        window.Split?.openTab(path, name);
+        window.Engine?.restoreScroll(scroll);
+      }
+    } catch (e) {
+      showNotice(`Failed to reload ${name}: ${errText(e)}`);
+    }
+  }
+  // else: Keep changes, buffer stays dirty
+}
+
+// Full rescan: reload all clean buffers
+async function fullRescan() {
+  if (!TAURI || !wsRoot) return;
+
+  // Get all open tab paths
+  const allTabs = window.Split?.tabIds() ?? [];
+  const dirtySet = new Set(window.Engine?.dirtyIds() ?? []);
+
+  // Reload clean buffers
+  for (const id of allTabs) {
+    if (dirtySet.has(id)) continue;
+
+    try {
+      const text = await invoke('read_file', { path: id });
+      window.Engine?.reload(id, text);
+    } catch {
+      // File might be deleted
+      if (!window.Engine?.isDirty(id)) {
+        window.Split?.closeUnder(id);
+        window.Engine?.closeUnder(id);
+      }
+    }
+  }
+
+  // Refresh tree and git
+  await reloadBranch(wsRoot);
+  refreshGit();
+}
+
+// Refresh tree branches and git status
+async function refreshTreeAndGit(events) {
+  // Collect affected directories
+  const dirs = new Set();
+  for (const e of events) {
+    const dir = e.path.slice(0, e.path.lastIndexOf('/'));
+    if (dir) dirs.add(dir);
+  }
+
+  // Reload affected branches
+  for (const dir of dirs) {
+    await reloadBranch(dir);
+  }
+
+  // Refresh git status
+  refreshGit();
+}
+
+// Setup file watcher event listeners
+function setupWatcher() {
+  if (!TAURI) return;
+
+  // Listen for batch events
+  TAURI.event.listen('watch://batch', (event) => {
+    if (state.zen) { zenPending = true; return; }
+    onWatchBatch(event.payload);
+  });
+
+  // Listen for errors
+  TAURI.event.listen('watch://error', (event) => {
+    showNotice(`File watcher error: ${event.payload.message}`);
+    watchReady = false;
+  });
+}
+
+// Start the watcher for the current workspace root
+async function startWatcher() {
+  if (!TAURI || !wsRoot) return;
+
+  try {
+    await invoke('watch_start', { root: wsRoot });
+    watchReady = true;
+  } catch (e) {
+    console.warn('Watcher failed to start:', e);
+  }
+}
+
+// Stop the watcher
+async function stopWatcher() {
+  if (!TAURI) return;
+
+  watchReady = false;
+  try {
+    await invoke('watch_stop');
+  } catch { /* ignore */ }
+}
+
+// Hook Engine.onSaved for backend suppression
+function initWatcherHooks() {
+  if (!TAURI) return;
+
+  if (window.Engine) {
+    const origOnSaved = Engine.onSaved;
+    Engine.onSaved = (id) => {
+      invoke('watch_suppress', { path: id }).catch(() => {});
+      if (origOnSaved) origOnSaved(id);
+    };
+  }
+}
 
 /* ============================================= tauri: git & session === */
 
@@ -2405,6 +2766,10 @@ async function bootTauri() {
   renderTree();
   refreshGit();
   await restoreSession((p) => remapPath(p, stored, wsRoot));
+  // File watcher: setup listeners and start after root is set
+  setupWatcher();
+  initWatcherHooks();
+  await startWatcher();
   setScreen('editor');
 }
 

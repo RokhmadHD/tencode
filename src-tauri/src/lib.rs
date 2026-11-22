@@ -1,19 +1,19 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use tauri::State;
-use walkdir::WalkDir;
 
 mod git_util;
+mod search_util;
 mod term_util;
+mod watch_util;
 
-/// Directory trees excluded from project search (managed/noisy output).
-const SKIP_DIRS: [&str; 5] = [".git", "target", "node_modules", "dist", ".tencode"];
-/// Skip big files in search so the walk stays responsive on large repos.
-const MAX_FILE_BYTES: u64 = 1024 * 1024;
+use watch_util::{WatchState, stop_watcher, record_write};
+/// the frontend there was more.
 const MAX_MATCHES: usize = 500;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -33,7 +33,48 @@ pub struct SearchMatch {
     pub path: String,
     /// 1-based line number.
     pub line: usize,
+    /// Match start in UTF-16 code units (JS string index) within `text`.
+    pub col: usize,
+    /// Match length in UTF-16 code units.
+    pub len: usize,
     pub text: String,
+}
+
+/// Search/replace options from the frontend; absent fields default to off.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SearchOptsDto {
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub regex: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchReport {
+    pub matches: Vec<SearchMatch>,
+    /// True when the cap stopped the walk before finishing.
+    pub truncated: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplaceReport {
+    pub files_changed: usize,
+    pub replacements: usize,
+    /// Absolute paths of the files actually written, so the frontend can reload
+    /// clean buffers from disk.
+    pub changed_paths: Vec<String>,
+    /// Files the backend refused or was told to skip (dirty buffers).
+    pub skipped: Vec<SkippedFile>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedFile {
+    pub path: String,
+    /// "dirty" | "large" | "binary" | "io: …"
+    pub reason: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -83,12 +124,17 @@ pub fn run() {
     let app = tauri::Builder::default()
         .manage(WorkspaceRoot(Mutex::new(None)))
         .manage(TermState::default())
+        .manage(WatchState::default())
         .on_window_event(|window, event| {
             // Destroyed (not CloseRequested): the frontend may still cancel a close
             // (dirty-buffer prompt), and the shells must survive that.
             if matches!(event, tauri::WindowEvent::Destroyed) && window.label() == "main" {
                 if let Some(s) = window.app_handle().try_state::<TermState>() {
                     kill_all_core(&s);
+                }
+                // Stop watcher on window destroyed
+                if let Some(w) = window.app_handle().try_state::<WatchState>() {
+                    stop_watcher(&w);
                 }
             }
         })
@@ -100,6 +146,7 @@ pub fn run() {
             save_file_dialog,
             list_files,
             search_project,
+            project_replace,
             git_status,
             git_changes,
             git_diff,
@@ -128,6 +175,9 @@ pub fn run() {
             term_kill,
             term_ack,
             term_kill_all,
+            watch_start,
+            watch_stop,
+            watch_suppress,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tencode");
@@ -136,6 +186,10 @@ pub fn run() {
         if let tauri::RunEvent::Exit = event {
             if let Some(s) = app_handle.try_state::<TermState>() {
                 kill_all_core(&s);
+            }
+            // Stop watcher on exit
+            if let Some(w) = app_handle.try_state::<WatchState>() {
+                stop_watcher(&w);
             }
         }
     });
@@ -213,10 +267,7 @@ fn set_root(state: State<'_, WorkspaceRoot>, path: String) -> Result<String, Str
 fn list_files(root: String) -> Result<Vec<String>, String> {
     const MAX_FILES: usize = 5000;
     let mut out = Vec::new();
-    for entry in WalkDir::new(&root)
-        .into_iter()
-        .filter_entry(|e| !is_pruned(e))
-    {
+    for entry in search_util::walk_files(Path::new(&root)) {
         let Ok(entry) = entry else { continue };
         if !entry.file_type().is_file() {
             continue;
@@ -249,58 +300,104 @@ fn save_file_dialog(default_name: String, contents: String) -> Result<Option<Str
     Ok(Some(path.to_string_lossy().into_owned()))
 }
 
-/// Substring search across the project. Trees under SKIP_DIRS are pruned at
-/// the walk level (not per entry) and results are capped, keeping the scan
-/// bounded even in huge repositories.
+/// Search across the project (literal / whole-word / regex). Trees under SKIP_DIRS are
+/// pruned at the walk level (not per entry), big files are skipped, and results are capped,
+/// keeping the scan bounded even in huge repositories. Each match carries its UTF-16 column
+/// so the frontend can highlight without recomputing.
 #[tauri::command]
 fn search_project(
     root: String,
     query: String,
-    case_sensitive: bool,
-) -> Result<Vec<SearchMatch>, String> {
-    if query.is_empty() {
-        return Ok(vec![]);
-    }
-    let needle = if case_sensitive { query } else { query.to_lowercase() };
+    opts: Option<SearchOptsDto>,
+) -> Result<SearchReport, String> {
+    let o = opts.unwrap_or_default();
+    let matcher = search_util::Matcher::new(&query, search_util::SearchOpts {
+        case_sensitive: o.case_sensitive,
+        whole_word: o.whole_word,
+        regex: o.regex,
+    })?;
     let mut matches: Vec<SearchMatch> = Vec::new();
-    'walk: for entry in WalkDir::new(&root).into_iter().filter_entry(|e| !is_pruned(e)) {
+    let mut truncated = false;
+    'walk: for entry in search_util::walk_files(Path::new(&root)) {
         let Ok(entry) = entry else { continue };
         if !entry.file_type().is_file() {
             continue;
         }
-        if entry.metadata().is_ok_and(|m| m.len() >= MAX_FILE_BYTES) {
+        if entry.metadata().is_ok_and(|m| m.len() >= search_util::MAX_FILE_BYTES) {
             continue;
         }
         let Ok(bytes) = fs::read(entry.path()) else { continue };
         let path = entry.path().to_string_lossy().into_owned();
         let text = String::from_utf8_lossy(&bytes);
         for (idx, line) in text.lines().enumerate() {
-            let hit = if case_sensitive {
-                line.contains(needle.as_str())
-            } else {
-                // Lower both sides so the match is Unicode-aware.
-                line.to_lowercase().contains(needle.as_str())
-            };
-            if hit {
+            for (col, len) in matcher.matches_in_line(line) {
                 matches.push(SearchMatch {
                     path: path.clone(),
                     line: idx + 1,
+                    col,
+                    len,
                     text: line.to_string(),
                 });
                 if matches.len() >= MAX_MATCHES {
+                    truncated = true;
                     break 'walk;
                 }
             }
         }
     }
-    Ok(matches)
+    Ok(SearchReport { matches, truncated })
 }
 
-/// filter_entry predicate: prune managed trees, never the root itself.
-fn is_pruned(entry: &walkdir::DirEntry) -> bool {
-    entry.depth() > 0
-        && entry.file_type().is_dir()
-        && SKIP_DIRS.contains(&entry.file_name().to_string_lossy().as_ref())
+/// Replace across the project. The backend recomputes every match itself (the frontend
+/// never sends match positions), so a search → replace race can only miss new matches,
+/// never corrupt old ones. Files listed in `skip_paths` (dirty editor buffers) are
+/// untouched; files that are too big or not valid UTF-8 are reported as skipped.
+#[tauri::command]
+fn project_replace(
+    root: String,
+    query: String,
+    replacement: String,
+    opts: Option<SearchOptsDto>,
+    skip_paths: Vec<String>,
+) -> Result<ReplaceReport, String> {
+    let o = opts.unwrap_or_default();
+    let matcher = search_util::Matcher::new(&query, search_util::SearchOpts {
+        case_sensitive: o.case_sensitive,
+        whole_word: o.whole_word,
+        regex: o.regex,
+    })?;
+    let skip: HashSet<&str> = skip_paths.iter().map(|s| s.as_str()).collect();
+    let mut report = ReplaceReport {
+        files_changed: 0,
+        replacements: 0,
+        changed_paths: Vec::new(),
+        skipped: Vec::new(),
+    };
+    for entry in search_util::walk_files(Path::new(&root)) {
+        let Ok(entry) = entry else { continue };
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path().to_string_lossy().into_owned();
+        if skip.contains(path.as_str()) {
+            report.skipped.push(SkippedFile { path, reason: "dirty".into() });
+            continue;
+        }
+        if entry.metadata().is_ok_and(|m| m.len() >= search_util::MAX_FILE_BYTES) {
+            report.skipped.push(SkippedFile { path, reason: "large".into() });
+            continue;
+        }
+        match search_util::replace_file(Path::new(&path), &matcher, &replacement) {
+            Ok(0) => {}
+            Ok(n) => {
+                report.files_changed += 1;
+                report.replacements += n;
+                report.changed_paths.push(path);
+            }
+            Err(reason) => report.skipped.push(SkippedFile { path, reason }),
+        }
+    }
+    Ok(report)
 }
 
 /// `git status --porcelain=v1 --untracked-files=all`, shelled out to avoid a
@@ -1713,6 +1810,87 @@ async fn term_kill_all(app: AppHandle) -> Result<(), String> {
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+/* ------------------------------------------------------ file watcher */
+
+use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
+use watch_util::{
+    debounce_loop, stop_watcher as stop_watcher_util, WatchError,
+};
+
+/// Start watching a workspace root. Stops any existing watcher.
+#[tauri::command]
+fn watch_start(
+    state: State<'_, WatchState>,
+    app: AppHandle,
+    root: String,
+) -> Result<(), String> {
+    // Stop existing watcher
+    stop_watcher_util(&state);
+
+    let root_path = PathBuf::from(&root);
+    if !root_path.is_dir() {
+        return Err("Not a directory".to_string());
+    }
+
+    // Create channel for events
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+
+    // Create watcher
+    let app_handle = app.clone();
+    let watcher = match RecommendedWatcher::new(
+        move |res: Result<notify::Event, notify::Error>| {
+            if let Ok(event) = res {
+                let _ = tx.send(event);
+            }
+        },
+        Config::default(),
+    ) {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = app_handle.emit("watch://error", WatchError {
+                message: e.to_string(),
+            });
+            return Err(e.to_string());
+        }
+    };
+
+    // Start watching
+    let mut w = watcher;
+    if let Err(e) = w.watch(&root_path, RecursiveMode::Recursive) {
+        let _ = app.emit("watch://error", WatchError {
+            message: e.to_string(),
+        });
+        return Err(e.to_string());
+    }
+
+    // Store watcher in state
+    *state.watcher.lock().map_err(|e| e.to_string())? = Some(w);
+    *state.root.lock().map_err(|e| e.to_string())? = Some(root_path.clone());
+    *state.stop_tx.lock().map_err(|e| e.to_string())? = Some(stop_tx);
+
+    // Spawn debounce thread
+    std::thread::spawn(move || {
+        debounce_loop(rx, stop_rx, app, root_path);
+    });
+
+    Ok(())
+}
+
+/// Stop the file watcher.
+#[tauri::command]
+fn watch_stop(state: State<'_, WatchState>) -> Result<(), String> {
+    stop_watcher_util(&state);
+    Ok(())
+}
+
+/// Record a path that was written by the editor (self-write suppression).
+#[tauri::command]
+fn watch_suppress(state: State<'_, WatchState>, path: String) -> Result<(), String> {
+    record_write(&state, Path::new(&path));
+    Ok(())
 }
 
 #[cfg(test)]

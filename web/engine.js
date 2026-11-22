@@ -2722,6 +2722,8 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     buf.dirty = false;
     Engine.onDirty?.(buf.id, false);
     if (!TAURI) return Promise.resolve();
+    // Pre-suppress self-write BEFORE invoke
+    window.suppressWatch?.([buf.path]);
     return invoke('write_file', { path: buf.path, contents: buf.lines.join('\n') })
       .then(
         () => { try { Engine.onSaved?.(buf.id); } catch (err) { console.warn('onSaved', err); } },

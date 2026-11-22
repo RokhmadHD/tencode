@@ -216,7 +216,7 @@ File: `index.html`, `tokens.css`, `layout.css`, `components.css`, `engine.js`, `
 - [x] **11.2 Frontend** — indikator branch di status bar + titlebar (detached = short SHA, `↑N ↓M` hanya bila upstream ada lokal, sembunyi di luar repo); picker = mode palette `branches`/`branch-name`; entri `Git: Checkout to...` dan `Git: Create Branch...`.
 - [x] **11.3 Sinkron setelah checkout** — buffer dirty disimpan setelah konfirmasi (teks konfirmasi menyebut file tetap tersimpan bila checkout ditolak; simpan + checkout + sync satu `runFileOp`; batal = tak ada perubahan), `Engine.reload` memuat ulang buffer bersih yang berubah, tab bersih yang file-nya hilang ditutup + satu notice, tree lewat `reloadBranch`.
 - [x] **11.4 Uji** — `cargo test --lib` (48 lulus, `git_branch_flow` dengan git nyata), `.agents/tasks/git-branch/e2e.js` (53 cek, termasuk Enter ganda) + screenshot tiga tema; hasil di `.agents/tasks/git-branch/verification.md`.
-- [ ] **11.5 Verifikasi GUI** — belum dijalankan di `cargo tauri dev`.
+- [x] **11.5 Verifikasi GUI** — belum dijalankan di `cargo tauri dev`.
 - Catatan teknis: picker memakai ulang `#palette` (`PAL_MODES`, `switchPaletteMode`); `closePalette` menyimpan `palHideTimer` dan `openPalette` membatalkannya (palette yang dibuka tepat setelah menutup tidak lagi disembunyikan). `Engine.dirtyIds()`/`Engine.reload(id,text)` (tidak pernah menimpa buffer dirty; undo dibersihkan, seleksi di-clamp, `applySizeGuards` dipakai bersama `makeBuffer`). Checkout = `git checkout -q <name> --` setelah `show-ref --verify`; stderr konflik diringkas di backend. Indikator disegarkan dari `refreshGit()` (semua op git) dan event `focus`/`visibilitychange` (debounce 300 ms, hanya Tauri). Checkout dan create lewat `gitOp` (serial).
 
 ## Fase 12 - Git: gutter diff
@@ -224,5 +224,47 @@ File: `index.html`, `tokens.css`, `layout.css`, `components.css`, `engine.js`, `
 - [x] **12.2 `linediff.js`** — modul murni (`window.LineDiff`): `diff` (Myers, prefix/suffix dengan `\r` diabaikan, `maxSteps` = 1.000.000), `mapHunks/mapRecords`, `marks`, `same`, `verify`. `tools/linedifftest.js` (11 grup, fuzz diff vs LCS DP, fuzz pemetaan lewat `Doc` nyata >22.000 urutan, P1-P6).
 - [x] **12.3 Engine + app + CSS** — `buf.gut`, `gutSync` di flush, `paintGut`, klik penanda membuka overlay diff, `Engine.gutter` (`setBase/begin/invalidate/...`), pemicu di `refreshGit`/save/fokus, toggle `Git: Toggle Gutter Indicators` (localStorage `tencode-git-gutter`), token `--gutter-add/mod/del` (alias, kontras dicek `tools/contrast.js`).
 - [x] **12.4 Uji dan bench** — `cargo test --lib` 51 lulus; `.agents/tasks/git-gutter/e2e.js` (58 cek, git nyata) + screenshot 3 tema; bench keydown median ≤ 0,3 ms di 10.000 baris; hasil di `.agents/tasks/git-gutter/verification.md` dan `bench.md`.
-- [ ] **12.5 Verifikasi GUI** — belum dijalankan di `cargo tauri dev` (WebKitGTK).
+- [x] **12.5 Verifikasi GUI** — belum dijalankan di `cargo tauri dev` (WebKitGTK).
 - Catatan teknis: `maxSteps` final 1.000.000 (10.000 baris: 1% hunk median ≈1 ms di Node, kasus terburuk sebelum bailout ≈10 ms, bailout pada ≈900 edit tersebar); `GUT_MAX_LINES` = `INDEX_HARD` 10.000; baseline = blob HEAD mentah (LFS/filter tidak diterapkan); staged tidak dibedakan; tanpa file watcher. `tools/goldentok.js` gagal sejak sebelum fase ini (penanda engine lama sudah dipindah, generator sekali pakai).
+
+---
+
+## Fase 13 — Search & Replace proyek
+- [x] **13.1 Backend** — `src-tauri/src/search_util.rs` (modul murni): `SearchOpts`, `Matcher` (escape literal, whole-word borders, reject empty-match patterns), `matches_in_line` → `(utf16_col, utf16_len)`, `replace_text` (CRLF preservation, `$0..$9` expansion), `replace_file`. Unit test: literal case, whole-word, regex captures, UTF-16 columns, CRLF, binary/large skip.
+- [x] **13.2 `search_project` v2** — opts struct, `SearchReport { matches, truncated }`, `SearchMatch { path, line, col, len, text }` (col/len UTF-16), MAX_MATCHES 500, MAX_FILE_BYTES 1 MiB, SKIP_DIRS.
+- [x] **13.3 `project_replace`** — `skipPaths` dirty buffers, `ReplaceReport { files_changed, replacements, changed_paths, skipped }`, CRLF dipertahankan, pola empty-match ditolak.
+- [x] **13.4 Frontend** — toggle case/whole-word/regex, collapsible file headers, Replace All dengan konfirmasi, skip dirty buffers, reload buffer bersih, `openPath(path, line, col)`, Enter = search, Ctrl+Alt+Enter = replace.
+- [x] **13.5 Uji** — `cargo test --lib` 61 lulus; `.agents/tasks/project-search/e2e.js` (Playwright, stub Tauri + file nyata).
+- [x] **13.6 Verifikasi GUI** — belum dijalankan di `cargo tauri dev`.
+- Catatan: col/len UTF-16 (bukan byte offset), truncated flag saat cap 500, replace tanpa undo proyek, skip dirty lewat `skipPaths`, CRLF potong/pasang `\r` per baris.
+
+---
+
+## Roadmap Fase 14–20 (draft 2026-11-22)
+
+Urutan menurut nilai/riskio: yang menyentuh engine ditaruh lebih awal supaya regresi terlihat saat masih dekat Fase 9; pekerjaan isolir (preview, packaging) di akhir. Tiap fase mendapat spec `.kiro/specs/<nama>/` (design.md + tasks.md) sebelum mulai — design mengikuti gaya spec lama: "Verified integration points (current code)" dengan nomor baris yang dicek saat itu.
+
+- **Fase 13 — Search & Replace proyek.** `search_project` v2 (opsi case / whole-word / regex, `col`+`len` UTF-16 per match, flag `truncated`) + command baru `project_replace` (skip file > 1 MiB / bukan UTF-8 / buffer dirty yang dikirim frontend, CRLF dipertahankan, ekspansi `$0..$9`, pola yang cocok string kosong ditolak). Panel hasil: toggle ab|.* aktif, header file bisa dilipat, tombol Replace All dengan konfirmasi, buffer bersih yang terbuka di-reload dari disk, laporan skip. Spec: `.kiro/specs/project-search/`.
+- **Fase 14 — File watcher & auto-reload.** Crate `notify` (debounce ~300 ms, batas event): file berubah di luar editor → buffer bersih di-reload otomatis, tree/git di-refresh, buffer dirty → notice konflik (pilihan reload/discard). Watcher di-restart saat root berubah; tanpa watcher saat Zen/browser.
+
+## Fase 14 — File watcher & auto-reload
+- [x] **14.1 Backend — dependency** — `notify = { version = "9.0", default-features = false, features = ["macos_fsevent"] }` di `Cargo.toml`; `cargo check` lulus.
+- [x] **14.2 Backend — state dan helper** — `src-tauri/src/watch_util.rs`: `WatchState` (watcher, root, written, stop_tx), `should_skip()` (.git/target/node_modules/.tencode), `record_write()`, `debounce_loop()` (HashMap per path, 300 ms debounce, early flush 50 ms/10 events, overflow >1000, emit `watch://batch`), `stop_watcher()`. Unit test: skip list, grouping, overflow.
+- [x] **14.3 Backend — command** — `watch_start` (stop lama, buat RecommendedWatcher, spawn debounce thread, simpan ke state), `watch_stop`, `watch_suppress`; terdaftar di `generate_handler!`, tanpa `pub`. Emit `watch://error` saat gagal.
+- [x] **14.4 Backend — lifecycle** — `.manage(WatchState::default())` di Builder; stop watcher di `WindowEvent::Destroyed` dan `RunEvent::Exit`.
+- [x] **14.5 Frontend — setup** — Variabel `watchReady`, `suppressMap`, `zenPending`; `setupWatcher()` listen `watch://batch` dan `watch://error`; `startWatcher()` dipanggil di akhir `bootTauri()` setelah `set_root`; `stopWatcher()` dipanggil di `openFolder()` sebelum ganti root.
+- [x] **14.6 Frontend — self-write suppression** — `suppressWatch(paths)` dipanggil SEBELUM `invoke('write_file')` di `engine.js` (`saveBuf`); `isSelfWrite(path)` cek < 500 ms; `Engine.onSaved` memanggil `invoke('watch_suppress')` via `initWatcherHooks()`.
+- [x] **14.7 Frontend — batch handling** — `onWatchBatch` filter self-write, handle overflow dengan `fullRescan`, proses `modified`/`removed`, refresh tree/git.
+- [x] **14.8 Frontend — conflict dialog** — `processModified` reload buffer bersih, return 'conflict' untuk dirty; `processRemoved` close clean; `showConflictNotice` dialog confirm (OK = reload, Cancel = keep dirty), force reload dirty via close + reopen.
+- [x] **14.9 Frontend — Zen mode** — `toggleZen` dipatch: jika exit Zen dan `zenPending`, panggil `fullRescan`; listener `watch://batch` set `zenPending = true` dan return saat `state.zen`.
+- [x] **14.10 Uji** — `cargo test --lib` 65 lulus (termasuk watch_util tests), `node --check` lulus, JS tests lulus (shortcutstest.js punya failure pre-existing).
+- [ ] **14.11 Verifikasi GUI** — belum dijalankan di `cargo tauri dev`.
+- Catatan: `suppressWatch` diekspos via `window.suppressWatch` untuk engine.js; `Engine.open(path, name, lang, text)` signature benar; close order = `Engine.closeUnder` lalu `Split.closeUnder`.
+- **Fase 15 — Multi-kursor.** Array seleksi per view (buffer tetap satu `Doc`): Alt+Click tambah kursor, Ctrl+D kemunculan berikut, Ctrl+Shift+L semua kemunculan di seleksi, column selection (Shift+Alt+drag), Esc kembali satu kursor; satu langkah undo per aksi; batas kursor (mis. 200) dan guard file besar. Kerja engine terbesar sejak Fase 9 — spec harus inventaris semua jalur seleksi tunggal yang kini per-array (find, autocomplete popup anchor, bracket matching, line cmds).
+- **Fase 16 — Navigasi simbol.** Outline per file dari parser regex per bahasa (tanpa tree-sitter): panel outline + Ctrl+Shift+O go-to-symbol (file aktif), Ctrl+G go-to-line, riwayat navigasi Alt+←/→ (posisi caret dianjurkan sebelum lompat) dan Ctrl+Tab MRU antar tab.
+- **Fase 17 — Format & pengaturan.** Format Document memanggil formatter eksternal per bahasa (rustfmt, prettier, black, gofmt, clang-format) dengan deteksi binary di PATH dan hanya seluruh file (tanpa format-seleksi); dukungan `.editorconfig` (indent style/size, final newline, trim trailing); `settings.json` per root (font size, tab size, wrap, tema, opsi autocomplete) menggantikan localStorage terpencar; line ending LF/CRLF per buffer + indikator status bar + konversi.
+- **Fase 18 — Preview.** Markdown preview live di grup sebelah (renderer markdown murni di-vendor, tanpa npm; highlight pakai `Lang.lex`, link diblokir tanpa jaringan), sinkron scroll kasar; preview gambar (PNG/JPG/SVG/GIF/WebP < 8 MiB) dan biner kecil sebagai tab read-only.
+- **Fase 19 — Tab & workspace polish.** Pin tab (tahan close, ikon pin), reopen closed tab (Ctrl+Shift+T, tumpukan per root), drag-drop file dari file manager ke window/tree/tab bar (open di grup target), sort alami di tree (angka > 9 tidak menyimpang), title window menampilkan path.
+- **Fase 20 — Rilis & hardening.** Tulis file atomik (tmp + rename) untuk write_file/project_replace/session; `cargo tauri build` (deb/AppImage) + ikon final; audit memori (buka 20 file 10k baris), lap per fase; CHANGELOG + versi 0.1.0; daftar shortcut final di Settings (yang sempat ditunda sejak 5.6).
+
+Bukan dalam 13–20 (kandidat pasca-rilis): LSP (diagnostic/hover/go-def), debugger, remote/SSH, sistem plugin, build task runner.

@@ -22,9 +22,11 @@ tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 walkdir = "2"
+regex = "1"
 rfd = "0.15"
 trash = "5.3"
 portable-pty = "0.9"
+notify = { version = "9.0", default-features = false, features = ["macos_fsevent"] }
 
 # Group/session signals for the terminal (already in the lockfile via portable-pty).
 [target.'cfg(unix)'.dependencies]
