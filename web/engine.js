@@ -1422,6 +1422,174 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     st.sel = st.cursors[st.cursors.length - 1];
   }
 
+  // Find next occurrence of text in lines, starting from position with wrap
+  // text: string to find, startX/startY: position to start searching after
+  // direction: 1 for forward, -1 for backward
+  // Returns {x, y} of match start, or null if not found
+  function findNextOccurrence(text, startX, startY, direction) {
+    const lines = active.lines;
+    if (!text || !lines.length) return null;
+    const lineCount = lines.length;
+
+    if (direction > 0) {
+      // Search forward: check rest of current line, then subsequent lines, then wrap
+      const startLine = lines[startY];
+      const idxFromCurrent = startLine.indexOf(text, startX + 1);
+      if (idxFromCurrent >= 0) return { x: idxFromCurrent, y: startY };
+      for (let y = startY + 1; y < lineCount; y++) {
+        const idx = lines[y].indexOf(text);
+        if (idx >= 0) return { x: idx, y };
+      }
+      for (let y = 0; y < startY; y++) {
+        const idx = lines[y].indexOf(text);
+        if (idx >= 0) return { x: idx, y };
+      }
+      const idxWrap = startLine.indexOf(text);
+      if (idxWrap >= 0 && idxWrap <= startX) return { x: idxWrap, y: startY };
+    } else {
+      // Search backward
+      const startLine = lines[startY];
+      let lastIdx = -1;
+      let idx = startLine.indexOf(text);
+      while (idx >= 0 && idx < startX) {
+        lastIdx = idx;
+        idx = startLine.indexOf(text, idx + 1);
+      }
+      if (lastIdx >= 0) return { x: lastIdx, y: startY };
+      for (let y = startY - 1; y >= 0; y--) {
+        const line = lines[y];
+        let last = -1;
+        let i = line.indexOf(text);
+        while (i >= 0) {
+          last = i;
+          i = line.indexOf(text, i + 1);
+        }
+        if (last >= 0) return { x: last, y };
+      }
+      for (let y = lineCount - 1; y > startY; y--) {
+        const line = lines[y];
+        let last = -1;
+        let i = line.indexOf(text);
+        while (i >= 0) {
+          last = i;
+          i = line.indexOf(text, i + 1);
+        }
+        if (last >= 0) return { x: last, y };
+      }
+      let lastWrap = -1;
+      let iWrap = startLine.indexOf(text);
+      while (iWrap >= 0) {
+        lastWrap = iWrap;
+        iWrap = startLine.indexOf(text, iWrap + 1);
+      }
+      if (lastWrap >= 0) return { x: lastWrap, y: startY };
+    }
+    return null;
+  }
+
+  // Find all occurrences of text in lines
+  // text: string to find, range: optional {y0, y1} to limit search
+  // Returns array of {x, y} positions sorted by document order
+  function findAllOccurrences(text, range) {
+    const lines = active.lines;
+    if (!text || !lines.length) return [];
+    const results = [];
+    const y0 = range ? range.y0 : 0;
+    const y1 = range ? range.y1 : lines.length - 1;
+    for (let y = y0; y <= y1 && y < lines.length; y++) {
+      const line = lines[y];
+      let x = line.indexOf(text);
+      while (x >= 0) {
+        results.push({ x, y });
+        x = line.indexOf(text, x + 1);
+      }
+    }
+    return results;
+  }
+
+  // Get word or selection under primary cursor
+  // Returns {text, x, y} for word start, or null
+  function getTextUnderCursor() {
+    const { x, y } = head();
+    const line = active.lines[y];
+    // Check if there's a selection
+    const primary = st.cursors[st.cursors.length - 1];
+    if (primary.ax !== primary.hx || primary.ay !== primary.hy) {
+      // Return selected text
+      const [ax, ay, hx, hy] = ord();
+      if (ay === hy) {
+        return { text: line.slice(ax, hx), x: ax, y };
+      }
+      // Multi-line selection not supported for Ctrl+D
+      return null;
+    }
+    // Get word under cursor
+    if (!line.length) return null;
+    if (x > 0 && x <= line.length && IS_WORD(line[x - 1])) {
+      let a = x - 1;
+      while (a > 0 && IS_WORD(line[a - 1])) a--;
+      let b = x;
+      while (b < line.length && IS_WORD(line[b])) b++;
+      return { text: line.slice(a, b), x: a, y };
+    }
+    if (x < line.length && IS_WORD(line[x])) {
+      let a = x;
+      let b = x + 1;
+      while (a > 0 && IS_WORD(line[a - 1])) a--;
+      while (b < line.length && IS_WORD(line[b])) b++;
+      return { text: line.slice(a, b), x: a, y };
+    }
+    return null;
+  }
+
+  // Add cursor at next occurrence of word/selection under cursor (Ctrl+D)
+  function addCursorAtNextOccurrence() {
+    if (!active) return;
+    const wordInfo = getTextUnderCursor();
+    if (!wordInfo) return;
+    const { text, x, y } = wordInfo;
+    // Find next occurrence after current position
+    const next = findNextOccurrence(text, x, y, 1);
+    if (next) {
+      if (addCursorAt(next.x, next.y)) {
+        // Selection will be the word
+        const cursor = st.cursors[st.cursors.length - 1];
+        cursor.ax = next.x;
+        cursor.hx = next.x + text.length;
+        schedule(FL.SEL | FL.CARET);
+      }
+    }
+  }
+
+  // Add cursors at all occurrences of word/selection under cursor (Ctrl+Shift+L)
+  function addCursorsAtAllOccurrences() {
+    if (!active) return;
+    const wordInfo = getTextUnderCursor();
+    if (!wordInfo) return;
+    const { text, x, y } = wordInfo;
+    // Find all occurrences
+    const all = findAllOccurrences(text);
+    if (all.length <= 1) return; // Only current position
+    // Add cursors at each occurrence (up to limit)
+    const primary = st.cursors[st.cursors.length - 1];
+    // Start fresh from primary cursor position
+    const firstMatch = all.find(p => p.x === x && p.y === y) || all[0];
+    // Collapse to single cursor first
+    st.cursors = [{ ax: firstMatch.x, ay: firstMatch.y, hx: firstMatch.x + text.length, hy: firstMatch.y }];
+    st.sel = st.cursors[0];
+    // Add cursors at other occurrences
+    for (const pos of all) {
+      if (pos.x === firstMatch.x && pos.y === firstMatch.y) continue;
+      if (st.cursors.length >= CURSOR_LIMIT) {
+        showNotice('Maximum ' + CURSOR_LIMIT + ' cursors reached');
+        break;
+      }
+      st.cursors.push({ ax: pos.x, ay: pos.y, hx: pos.x + text.length, hy: pos.y });
+    }
+    st.sel = st.cursors[st.cursors.length - 1];
+    schedule(FL.SEL | FL.CARET);
+  }
+
   // replace the selected range with text; caretOffset puts the caret inside it
   function insertText(text, caretOffset = null) {
     const buf = active;
@@ -2183,6 +2351,8 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     else if (mod && !e.altKey && k === '/') toggleComment();
     else if (mod && !e.altKey && e.shiftKey && (k === 'k' || k === 'K')) deleteLines();
     else if (mod && !e.altKey && (k === 'l' || k === 'L') && !e.shiftKey) selectLine();
+    else if (mod && k === 'd' && !e.shiftKey) addCursorAtNextOccurrence();  // Ctrl+D: add cursor at next occurrence
+    else if (mod && e.shiftKey && k === 'L') addCursorsAtAllOccurrences();  // Ctrl+Shift+L: add cursors at all occurrences
     else if (mod && !e.altKey && k === 'Enter') insertLine(!e.shiftKey);
     else if (e.altKey && !mod && e.shiftKey && (k === 'ArrowUp' || k === 'ArrowDown')) duplicateLines(k === 'ArrowDown' ? 1 : -1);
     else if (e.altKey && !mod && !e.shiftKey && (k === 'ArrowUp' || k === 'ArrowDown')) moveLines(k === 'ArrowDown' ? 1 : -1);

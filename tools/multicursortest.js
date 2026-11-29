@@ -124,6 +124,138 @@ const assert = require('assert');
     return [{ ...primary }];
   }
 
+  // Find next occurrence of text in lines, starting from position with wrap
+  // text: string to find, startX/startY: position to start searching after
+  // direction: 1 for forward, -1 for backward
+  // Returns {x, y} of match start, or null if not found
+  function findNextOccurrence(text, startX, startY, direction, lines) {
+    if (!text || !lines.length) return null;
+    const lineCount = lines.length;
+    
+    if (direction > 0) {
+      // Search forward: check rest of current line, then subsequent lines, then wrap
+      // Check from startX+1 to end of current line
+      const startLine = lines[startY];
+      const idxFromCurrent = startLine.indexOf(text, startX + 1);
+      if (idxFromCurrent >= 0) {
+        return { x: idxFromCurrent, y: startY };
+      }
+      // Check subsequent lines
+      for (let y = startY + 1; y < lineCount; y++) {
+        const idx = lines[y].indexOf(text);
+        if (idx >= 0) return { x: idx, y };
+      }
+      // Wrap: check from beginning to startX on starting line
+      for (let y = 0; y < startY; y++) {
+        const idx = lines[y].indexOf(text);
+        if (idx >= 0) return { x: idx, y };
+      }
+      // Check start line from beginning to startX
+      const idxWrap = startLine.indexOf(text);
+      if (idxWrap >= 0 && idxWrap <= startX) {
+        return { x: idxWrap, y: startY };
+      }
+    } else {
+      // Search backward: check from beginning of current line to startX-1, then previous lines, then wrap
+      const startLine = lines[startY];
+      // Find all occurrences before startX
+      let lastIdx = -1;
+      let idx = startLine.indexOf(text);
+      while (idx >= 0 && idx < startX) {
+        lastIdx = idx;
+        idx = startLine.indexOf(text, idx + 1);
+      }
+      if (lastIdx >= 0) return { x: lastIdx, y: startY };
+      // Check previous lines (find last occurrence on each)
+      for (let y = startY - 1; y >= 0; y--) {
+        const line = lines[y];
+        let last = -1;
+        let i = line.indexOf(text);
+        while (i >= 0) {
+          last = i;
+          i = line.indexOf(text, i + 1);
+        }
+        if (last >= 0) return { x: last, y };
+      }
+      // Wrap: check lines after start
+      for (let y = lineCount - 1; y > startY; y--) {
+        const line = lines[y];
+        let last = -1;
+        let i = line.indexOf(text);
+        while (i >= 0) {
+          last = i;
+          i = line.indexOf(text, i + 1);
+        }
+        if (last >= 0) return { x: last, y };
+      }
+      // Check start line from end
+      let lastWrap = -1;
+      let iWrap = startLine.indexOf(text);
+      while (iWrap >= 0) {
+        lastWrap = iWrap;
+        iWrap = startLine.indexOf(text, iWrap + 1);
+      }
+      if (lastWrap >= 0) return { x: lastWrap, y: startY };
+    }
+    return null;
+  }
+
+  // Find all occurrences of text in lines, optionally within range
+  // text: string to find, lines: buffer lines
+  // range: optional {y0, y1} to limit search to line range
+  // Returns array of {x, y} positions (sorted by position in document)
+  function findAllOccurrences(text, lines, range) {
+    if (!text || !lines.length) return [];
+    const results = [];
+    const y0 = range ? range.y0 : 0;
+    const y1 = range ? range.y1 : lines.length - 1;
+    for (let y = y0; y <= y1 && y < lines.length; y++) {
+      const line = lines[y];
+      let x = line.indexOf(text);
+      while (x >= 0) {
+        results.push({ x, y });
+        x = line.indexOf(text, x + 1);
+      }
+    }
+    return results;
+  }
+
+  // Get word under cursor position
+  // x, y: cursor position, lines: buffer lines
+  // isWord: function to test if char is word character
+  // Returns {text, x, y} or null if no word
+  function wordUnderCursor(x, y, lines, isWord) {
+    if (y < 0 || y >= lines.length) return null;
+    const line = lines[y];
+    if (!line.length || x < 0 || x > line.length) return null;
+    
+    // Cursor position can be 0 to line.length (inclusive)
+    // If at end of line (x === line.length), we need to check the last char
+    // Otherwise, we check if cursor is within or at boundary of a word
+    
+    // Find word boundaries - check if cursor is inside or at end of a word
+    // First, check if the char before cursor position is a word char
+    // (cursor can be at end of word - position after last char)
+    if (x > 0 && x <= line.length && isWord(line[x - 1])) {
+      // Cursor is at or after a word char - expand left
+      let a = x - 1;
+      while (a > 0 && isWord(line[a - 1])) a--;
+      // Expand right from original position
+      let b = x;
+      while (b < line.length && isWord(line[b])) b++;
+      return { text: line.slice(a, b), x: a, y };
+    }
+    // Check if cursor is before a word char (at start of word)
+    if (x < line.length && isWord(line[x])) {
+      let a = x;
+      let b = x + 1;
+      while (a > 0 && isWord(line[a - 1])) a--;
+      while (b < line.length && isWord(line[b])) b++;
+      return { text: line.slice(a, b), x: a, y };
+    }
+    return null;
+  }
+
   return {
     CURSOR_LIMIT,
     addCursor,
@@ -135,6 +267,9 @@ const assert = require('assert');
     editAtCursors,
     removeCursor,
     collapseToPrimary,
+    findNextOccurrence,
+    findAllOccurrences,
+    wordUnderCursor,
   };
 });
 
@@ -403,6 +538,126 @@ t('columnRectToCursors: always produces valid cursors', () => {
       }
     }
   }
+});
+
+// Group 9: findNextOccurrence
+t('findNextOccurrence: finds next occurrence forward', () => {
+  const lines = ['foo bar foo'];
+  const result = MC.findNextOccurrence('foo', 0, 0, 1, lines);
+  assert.ok(result);
+  assert.strictEqual(result.x, 8);
+  assert.strictEqual(result.y, 0);
+});
+
+t('findNextOccurrence: wraps around forward', () => {
+  const lines = ['foo bar foo'];
+  const result = MC.findNextOccurrence('foo', 8, 0, 1, lines);
+  assert.ok(result);
+  assert.strictEqual(result.x, 0);
+  assert.strictEqual(result.y, 0);
+});
+
+t('findNextOccurrence: finds across lines', () => {
+  const lines = ['foo', 'bar', 'foo'];
+  const result = MC.findNextOccurrence('foo', 0, 0, 1, lines);
+  assert.ok(result);
+  assert.strictEqual(result.x, 0);
+  assert.strictEqual(result.y, 2);
+});
+
+t('findNextOccurrence: returns null when not found', () => {
+  const lines = ['foo bar'];
+  const result = MC.findNextOccurrence('baz', 0, 0, 1, lines);
+  assert.strictEqual(result, null);
+});
+
+t('findNextOccurrence: handles backward search', () => {
+  const lines = ['foo bar foo'];
+  const result = MC.findNextOccurrence('foo', 8, 0, -1, lines);
+  assert.ok(result);
+  assert.strictEqual(result.x, 0);
+  assert.strictEqual(result.y, 0);
+});
+
+t('findNextOccurrence: backward wraps around', () => {
+  const lines = ['foo bar foo'];
+  const result = MC.findNextOccurrence('foo', 0, 0, -1, lines);
+  assert.ok(result);
+  assert.strictEqual(result.x, 8);
+  assert.strictEqual(result.y, 0);
+});
+
+// Group 10: findAllOccurrences
+t('findAllOccurrences: finds all occurrences', () => {
+  const lines = ['foo bar foo baz foo'];
+  const result = MC.findAllOccurrences('foo', lines);
+  assert.strictEqual(result.length, 3);
+  assert.deepStrictEqual(result[0], { x: 0, y: 0 });
+  assert.deepStrictEqual(result[1], { x: 8, y: 0 });
+  assert.deepStrictEqual(result[2], { x: 16, y: 0 });
+});
+
+t('findAllOccurrences: finds across lines', () => {
+  const lines = ['foo', 'bar', 'foo'];
+  const result = MC.findAllOccurrences('foo', lines);
+  assert.strictEqual(result.length, 2);
+  assert.deepStrictEqual(result[0], { x: 0, y: 0 });
+  assert.deepStrictEqual(result[1], { x: 0, y: 2 });
+});
+
+t('findAllOccurrences: respects range', () => {
+  const lines = ['foo', 'foo', 'foo'];
+  const result = MC.findAllOccurrences('foo', lines, { y0: 1, y1: 1 });
+  assert.strictEqual(result.length, 1);
+  assert.deepStrictEqual(result[0], { x: 0, y: 1 });
+});
+
+t('findAllOccurrences: handles multiple per line', () => {
+  const lines = ['foofoo'];
+  const result = MC.findAllOccurrences('foo', lines);
+  assert.strictEqual(result.length, 2);
+  assert.strictEqual(result[0].x, 0);
+  assert.strictEqual(result[1].x, 3);
+});
+
+t('findAllOccurrences: returns empty when not found', () => {
+  const lines = ['bar baz'];
+  const result = MC.findAllOccurrences('foo', lines);
+  assert.strictEqual(result.length, 0);
+});
+
+// Group 11: wordUnderCursor
+t('wordUnderCursor: returns word at cursor', () => {
+  const lines = ['foo bar'];
+  const isWord = (c) => /[A-Za-z0-9_]/.test(c);
+  const result = MC.wordUnderCursor(2, 0, lines, isWord);
+  assert.ok(result);
+  assert.strictEqual(result.text, 'foo');
+  assert.strictEqual(result.x, 0);
+  assert.strictEqual(result.y, 0);
+});
+
+t('wordUnderCursor: returns null in whitespace', () => {
+  const lines = ['foo   bar'];
+  const isWord = (c) => /[A-Za-z0-9_]/.test(c);
+  const result = MC.wordUnderCursor(4, 0, lines, isWord);
+  assert.strictEqual(result, null);
+});
+
+t('wordUnderCursor: handles cursor at end of word', () => {
+  const lines = ['foo bar'];
+  const isWord = (c) => /[A-Za-z0-9_]/.test(c);
+  const result = MC.wordUnderCursor(3, 0, lines, isWord);
+  assert.ok(result);
+  assert.strictEqual(result.text, 'foo');
+});
+
+t('wordUnderCursor: handles cursor at end of line', () => {
+  const lines = ['foo'];
+  const isWord = (c) => /[A-Za-z0-9_]/.test(c);
+  const result = MC.wordUnderCursor(3, 0, lines, isWord);
+  assert.ok(result);
+  assert.strictEqual(result.text, 'foo');
 });
 
 console.log(`multicursortest: ${n} groups passed`);
