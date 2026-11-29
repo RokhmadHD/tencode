@@ -1376,6 +1376,39 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     schedule(FL.SEL | FL.CARET);
   }
 
+  // Start column selection mode
+  function startColumnMode(x, y) {
+    if (SNIP) snipEnd();
+    st.columnMode = { anchorX: x, anchorY: y, goalX: x };
+    // Create initial cursor at anchor
+    st.cursors = [{ ax: x, ay: y, hx: x, hy: y }];
+    st.sel = st.cursors[0];
+    schedule(FL.SEL | FL.CARET);
+  }
+
+  // Column selection: create cursors for a rectangular region
+  // x0, y0: anchor corner, x1, y1: opposite corner
+  function columnRectToCursors(x0, y0, x1, y1, lines) {
+    const cursors = [];
+    const [leftX, rightX] = x0 <= x1 ? [x0, x1] : [x1, x0];
+    const [topY, bottomY] = y0 <= y1 ? [y0, y1] : [y1, y0];
+    const xReversed = x0 > x1;
+    // Limit to CURSOR_LIMIT lines
+    const maxLines = Math.min(bottomY - topY + 1, CURSOR_LIMIT);
+    for (let i = 0; i < maxLines; i++) {
+      const y = topY + i;
+      const lineLen = lines[y].length;
+      const startCol = Math.min(leftX, lineLen);
+      const endCol = Math.min(rightX, lineLen);
+      if (xReversed) {
+        cursors.push({ ax: endCol, ay: y, hx: startCol, hy: y });
+      } else {
+        cursors.push({ ax: startCol, ay: y, hx: endCol, hy: y });
+      }
+    }
+    return cursors;
+  }
+
   // Insert text at explicit position without calling collapse()
   function insertTextAt(x, y, text) {
     const buf = active;
@@ -1398,6 +1431,16 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
       const key = `${c.ax},${c.ay},${c.hx},${c.hy}`;
       return seen.has(key) ? false : (seen.add(key), true);
     });
+  }
+
+  // Get lines touched by any cursor (deduped, sorted)
+  function cursorLines() {
+    const lines = new Set();
+    for (const c of st.cursors) {
+      const [y0, y1] = c.ay <= c.hy ? [c.ay, c.hy] : [c.hy, c.ay];
+      for (let y = y0; y <= y1; y++) lines.add(y);
+    }
+    return [...lines].sort((a, b) => a - b);
   }
 
   // Edit at all cursors: apply editFn at each cursor position, tracking offsets via Doc.since
@@ -1911,13 +1954,18 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     const tok = COMMENTS[buf.lang];
     if (!tok) return;
     const [open, close] = tok;
-    const [y0, y1] = lineRange();
-    let ys = [];
-    for (let y = y0; y <= y1; y++) if (buf.lines[y].trim()) ys.push(y);
-    if (!ys.length) {
-      if (y0 !== y1) return;
-      ys = [y0];   // a single blank line still takes a comment marker
-    }
+    // Use cursorLines() for multi-cursor, lineRange() for single cursor
+    const ys = st.cursors.length > 1 ? cursorLines() : (() => {
+      const [y0, y1] = lineRange();
+      let lines = [];
+      for (let y = y0; y <= y1; y++) if (buf.lines[y].trim()) lines.push(y);
+      if (!lines.length) {
+        if (y0 !== y1) return [];
+        lines = [y0];   // a single blank line still takes a comment marker
+      }
+      return lines;
+    })();
+    if (!ys.length) return;
     const un = ys.every((y) => {
       const t = buf.lines[y].trim();
       return t.startsWith(open) && (!close || (t.endsWith(close) && t.length >= open.length + close.length));
@@ -1944,26 +1992,33 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
         pos[y] = m; delta[y] = pre.length;
       }
     }
-    const s = st.sel;
-    const adj = (x, y) => (y in pos && x >= pos[y] ? Math.max(pos[y], x + delta[y]) : x);
-    s.ax = adj(s.ax, s.ay);
-    s.hx = adj(s.hx, s.hy);
+    // Adjust all cursor positions
+    for (const c of st.cursors) {
+      const adj = (x, y) => (y in pos && x >= pos[y] ? Math.max(pos[y], x + delta[y]) : x);
+      c.ax = adj(c.ax, c.ay);
+      c.hx = adj(c.hx, c.hy);
+    }
+    st.sel = st.cursors[st.cursors.length - 1];
     st.goalCol = null;
-    clampSel();
+    clampCursors(st, buf.lines);
     afterEdit();
   }
 
   function duplicateLines(dir) {
     const buf = active;
-    const [y0, y1] = lineRange();
+    // Multi-cursor: duplicate lines touched by any cursor
+    const [y0, y1] = st.cursors.length > 1 ? [Math.min(...cursorLines()), Math.max(...cursorLines())] : lineRange();
     const block = buf.lines.slice(y0, y1 + 1);
     pushUndo();
     if (dir > 0) {
       Doc.splice(buf, y1 + 1, 0, block);
-      st.sel.ay += block.length; st.sel.hy += block.length;   // selection follows the lower copy
+      // Adjust all cursor positions
+      for (const c of st.cursors) { c.ay += block.length; c.hy += block.length; }
     } else {
-      Doc.splice(buf, y0, 0, block);                            // selection stays on the upper copy
+      Doc.splice(buf, y0, 0, block);
+      // Cursors stay on upper copy
     }
+    st.sel = st.cursors[st.cursors.length - 1];
     st.goalCol = null;
     afterEdit();
   }
@@ -1986,7 +2041,8 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
 
   function deleteLines() {
     const buf = active;
-    const [y0, y1] = lineRange();
+    // Multi-cursor: delete lines touched by any cursor
+    const [y0, y1] = st.cursors.length > 1 ? [Math.min(...cursorLines()), Math.max(...cursorLines())] : lineRange();
     const x = st.sel.hx;
     pushUndo();
     Doc.splice(buf, y0, y1 - y0 + 1, []);
@@ -2009,17 +2065,30 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
   function selectLine() {
     const buf = active;
     const last = buf.lines.length - 1;
-    const [x0, y0, x1, y1] = ord();
-    let ay = y0, hy, hx = 0;
-    if (x0 === 0 && x1 === 0 && y1 > y0) {              // already whole lines: grow by one
-      hy = Math.min(y1 + 1, last);
-      if (y1 === last) hx = buf.lines[last].length;
-    } else if (y1 < last) {
-      hy = y1 + 1;
+    // Multi-cursor: expand each cursor to its line
+    if (st.cursors.length > 1) {
+      for (const c of st.cursors) {
+        const ay = c.ay <= c.hy ? c.ay : c.hy;
+        const by = c.ay <= c.hy ? c.hy : c.ay;
+        c.ax = 0;
+        c.hx = buf.lines[by].length;
+        c.ay = ay;
+        c.hy = by;
+      }
     } else {
-      hy = last; hx = buf.lines[last].length;
+      const [x0, y0, x1, y1] = ord();
+      let ay = y0, hy, hx = 0;
+      if (x0 === 0 && x1 === 0 && y1 > y0) {              // already whole lines: grow by one
+        hy = Math.min(y1 + 1, last);
+        if (y1 === last) hx = buf.lines[last].length;
+      } else if (y1 < last) {
+        hy = y1 + 1;
+      } else {
+        hy = last; hx = buf.lines[last].length;
+      }
+      st.sel = { ax: 0, ay, hx, hy };
     }
-    st.sel = { ax: 0, ay, hx, hy };
+    st.sel = st.cursors[st.cursors.length - 1];
     st.goalCol = null;
     paintAll();
   }
@@ -2229,6 +2298,72 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     if (e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey) {
       const p = posFromEvent(e);
       addCursorAt(p.x, p.y);
+      focus(); paintAll();
+      e.preventDefault();
+      return;
+    }
+    // Shift+Alt+drag for column selection
+    if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey) {
+      const p = posFromEvent(e);
+      startColumnMode(p.x, p.y);
+      // Set up column-mode drag
+      dragEnd?.();
+      const pos = { x: e.clientX, y: e.clientY };
+      const buf0 = active, st0 = st;
+      let loopRaf = 0;
+      const apply = () => {
+        if (active !== buf0 || st !== st0) { up(); return; }
+        const q = posFromEvent({ clientX: pos.x, clientY: pos.y });
+        st.columnMode.goalX = q.x;
+        // Clamp y to buffer bounds
+        const y0 = st.columnMode.anchorY;
+        const y1 = Math.min(Math.max(0, q.y), active.lines.length - 1);
+        st.cursors = columnRectToCursors(st.columnMode.anchorX, y0, q.x, y1, active.lines);
+        st.sel = st.cursors[st.cursors.length - 1];
+        st.goalCol = null;
+        paintAll(false);
+      };
+      const move = (ev) => {
+        if (ev.buttons === 0) { up(); return; }
+        pos.x = ev.clientX; pos.y = ev.clientY; apply();
+      };
+      const loop = () => {
+        loopRaf = 0;
+        if (!active || dead || active !== buf0) { up(); return; }
+        const r = surface.getBoundingClientRect();
+        let dy = 0, dx = 0;
+        if (pos.y < r.top + DRAG_BAND) dy = -Math.min(40, (r.top + DRAG_BAND - pos.y) / 2);
+        else if (pos.y > r.bottom - DRAG_BAND) dy = Math.min(40, (pos.y - (r.bottom - DRAG_BAND)) / 2);
+        if (pos.x > r.right - DRAG_BAND) dx = Math.min(40, (pos.x - (r.right - DRAG_BAND)) / 2);
+        else if (pos.x < r.left + M.gw && M.sLeft > 0) dx = -Math.min(40, (r.left + M.gw - pos.x) / 2 + 1);
+        if (dy || dx) {
+          surface.scrollTop += dy;
+          surface.scrollLeft += dx;
+          M.sTop = surface.scrollTop; M.sLeft = surface.scrollLeft;
+          if (st) { st.scrollTop = M.sTop; st.scrollLeft = M.sLeft; }
+          apply();
+        }
+        loopRaf = requestAnimationFrame(loop);
+      };
+      const up = () => {
+        window.removeEventListener('pointermove', move);
+        window.removeEventListener('pointerup', up);
+        window.removeEventListener('pointercancel', up);
+        window.removeEventListener('blur', up);
+        if (loopRaf) cancelAnimationFrame(loopRaf);
+        loopRaf = 0;
+        try { codeEl.releasePointerCapture(e.pointerId); } catch { /* not captured */ }
+        if (dragEnd === up) dragEnd = null;
+        // Clear columnMode, keep cursors
+        st.columnMode = null;
+      };
+      dragEnd = up;
+      try { codeEl.setPointerCapture(e.pointerId); } catch { /* synthetic pointer */ }
+      on(window, 'pointermove', move);
+      on(window, 'pointerup', up);
+      on(window, 'pointercancel', up);
+      on(window, 'blur', up);
+      loopRaf = requestAnimationFrame(loop);
       focus(); paintAll();
       e.preventDefault();
       return;
@@ -2603,6 +2738,8 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
   }
   function fOpen(rep) {
     if (!active || !fwEl || !M.visible) return;
+    // Collapse multi-cursor when find opens
+    if (st.cursors.length > 1) collapseToPrimary();
     const wasOpen = F.open;
     if (F.view && F.view !== view) { F.view.find.clearLayer(); clearTimeout(F.timer); F.timer = 0; }
     F.view = view;                                     // the widget follows the view it searches
@@ -2659,6 +2796,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
   function acSchedule(kind) {
     const buf = active;
     if (!buf || buf.readOnly || document.activeElement !== ta) return;
+    if (st.cursors.length > 1) return;  // no autocomplete with multi-cursor
     const { x, y } = head();
     AC.job = { gen: ++AC.gen, run: acRun, view, buf, rev: buf.rev, x, y, kind };
     if (AC.pending) return;
@@ -2771,7 +2909,10 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     if (!buf || buf.readOnly || (buf.idx && buf.idx.skip && !SNIP)) return false;   // index off: Ctrl+Space passes through
     const k = e.key;
     const mod = e.ctrlKey || e.metaKey;
-    if (e.code === 'Space' && e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) { acSchedule('manual'); return true; }
+    if (e.code === 'Space' && e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) {
+      if (st.cursors.length > 1) return true;  // consume, no popup with multi-cursor
+      acSchedule('manual'); return true;
+    }
     if (AC.open && AC.view === view) {
       const plain = !mod && !e.altKey && !e.shiftKey;
       if (k === 'Escape') { acClose(); return true; }
@@ -2984,8 +3125,13 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     if (!active || !st) return;
     const recs = Doc.since(active, st.mapped);
     st.mapped = active.doc.seq;
-    if (recs === null) clampSel();
-    else if (recs.length) { st.sel = ViewSync.mapSelRecs(st.sel, recs, active.lines); st.goalCol = null; }
+    if (recs === null) clampCursors(st, active.lines);
+    else if (recs.length) {
+      // Remap all cursors through Doc records
+      st.cursors = mergeCursors(st.cursors.map(c => ViewSync.mapSelRecs(c, recs, active.lines)));
+      st.sel = st.cursors[st.cursors.length - 1];
+      st.goalCol = null;
+    }
     schedule(DECOR_ALL);
     if (F.view === view) fSchedule();
   }
