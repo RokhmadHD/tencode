@@ -488,6 +488,17 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     s.hx = Math.min(Math.max(0, s.hx), lines[s.hy].length);
   }
 
+  // Clamp all cursors to buffer bounds
+  function clampCursors(st, lines) {
+    const last = lines.length - 1;
+    for (const c of st.cursors) {
+      c.ay = Math.min(Math.max(0, c.ay), last);
+      c.hy = Math.min(Math.max(0, c.hy), last);
+      c.ax = Math.min(Math.max(0, c.ax), lines[c.ay].length);
+      c.hx = Math.min(Math.max(0, c.hx), lines[c.hy].length);
+    }
+  }
+
   // per (view, buffer) state; a view opened from another view starts at that view's caret/scroll
   function viewState(buf, vid, from) {
     let s = buf.vs.get(vid);
@@ -1323,17 +1334,6 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     s.hx = Math.min(Math.max(0, s.hx), active.lines[s.hy].length);
   }
 
-  // Clamp all cursors to buffer bounds
-  function clampCursors(st, lines) {
-    const last = lines.length - 1;
-    for (const c of st.cursors) {
-      c.ay = Math.min(Math.max(0, c.ay), last);
-      c.hy = Math.min(Math.max(0, c.hy), last);
-      c.ax = Math.min(Math.max(0, c.ax), lines[c.ay].length);
-      c.hx = Math.min(Math.max(0, c.hx), lines[c.hy].length);
-    }
-  }
-
   // Add cursor at position, clamp, dedupe, enforce CURSOR_LIMIT
   function addCursorAt(x, y) {
     if (st.cursors.length >= CURSOR_LIMIT) {
@@ -1376,9 +1376,62 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     schedule(FL.SEL | FL.CARET);
   }
 
+  // Insert text at explicit position without calling collapse()
+  function insertTextAt(x, y, text) {
+    const buf = active;
+    const line = buf.lines[y];
+    const parts = text.split('\n');
+    if (parts.length === 1) {
+      Doc.setLine(buf, y, line.slice(0, x) + text + line.slice(x));
+    } else {
+      const ins = parts.slice();
+      ins[0] = line.slice(0, x) + ins[0];
+      ins[ins.length - 1] += line.slice(x);
+      Doc.splice(buf, y, 1, ins);
+    }
+  }
+
+  // Merge overlapping cursors (same ax/ay/hx/hy). Returns new deduped array.
+  function mergeCursors(cursors) {
+    const seen = new Set();
+    return cursors.filter(c => {
+      const key = `${c.ax},${c.ay},${c.hx},${c.hy}`;
+      return seen.has(key) ? false : (seen.add(key), true);
+    });
+  }
+
+  // Edit at all cursors: apply editFn at each cursor position, tracking offsets via Doc.since
+  // editFn: (x, y) => void, applied bottom-to-top, right-to-left
+  function editAtAllCursors(editFn) {
+    if (st.cursors.length <= 1) return;
+    const buf = active;
+    const seq0 = buf.doc.seq;
+    // Sort cursors bottom-to-top, right-to-left
+    const sorted = [...st.cursors].sort((a, b) => b.hy - a.hy || b.hx - a.hx);
+    // Apply edits
+    for (const c of sorted) {
+      editFn(c.hx, c.hy);
+    }
+    // Remap all cursors through Doc records
+    const recs = Doc.since(buf, seq0);
+    if (recs && recs.length) {
+      st.cursors = st.cursors.map(c => ViewSync.mapSelRecs(c, recs, buf.lines));
+    }
+    // Merge overlapping cursors
+    st.cursors = mergeCursors(st.cursors);
+    st.sel = st.cursors[st.cursors.length - 1];
+  }
+
   // replace the selected range with text; caretOffset puts the caret inside it
   function insertText(text, caretOffset = null) {
     const buf = active;
+    // Multi-cursor: apply at all cursors
+    if (st.cursors.length > 1) {
+      editAtAllCursors((x, y) => insertTextAt(x, y, text));
+      clampSel();
+      afterEdit();
+      return;
+    }
     const [x0, y0, x1, y1] = ord();
     const parts = text.split('\n');
     if (parts.length === 1) {
@@ -1403,6 +1456,14 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
 
   function typeChar(ch) {
     const buf = active;
+    // Multi-cursor: skip auto-pair, just insert char at all cursors
+    if (st.cursors.length > 1) {
+      pushUndo('type');
+      editAtAllCursors((x, y) => insertTextAt(x, y, ch));
+      clampSel();
+      afterEdit();
+      return;
+    }
     const { x, y } = head();
     const line = buf.lines[y];
     const isQuote = QUOTES.has(ch);
@@ -1448,6 +1509,30 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
   function newline() {
     const buf = active;
     pushUndo();
+    // Multi-cursor: insert newline at all cursors with auto-indent per cursor
+    if (st.cursors.length > 1) {
+      editAtAllCursors((x, y) => {
+        const line = buf.lines[y];
+        const before = line.slice(0, x);
+        const after = line.slice(x);
+        const indent = (before.match(/^[ \t]*/) || [''])[0];
+        const endsOpen = /[([{]\s*$/.test(before);
+        const opener = before.trimEnd().slice(-1);
+        const pad = ' '.repeat(buf.unit);
+        let lines;
+        if (endsOpen && after[0] && PAIRS[opener] === after[0]) {
+          lines = [before, indent + pad, indent + after];
+        } else if (endsOpen) {
+          lines = [before, indent + pad + after];
+        } else {
+          lines = [before, indent + after];
+        }
+        Doc.splice(buf, y, 1, lines);
+      });
+      clampSel();
+      afterEdit();
+      return;
+    }
     const [x0, y0, x1, y1] = ord();
     const before = buf.lines[y0].slice(0, x0);
     const after = buf.lines[y1].slice(x1);
@@ -1480,6 +1565,29 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
   function backspace(mod) {
     const buf = active;
     if (selText()) { pushUndo(); insertText(''); return; }
+    // Multi-cursor: process all cursors
+    if (st.cursors.length > 1) {
+      pushUndo();
+      editAtAllCursors((x, y) => {
+        if (x === 0 && y === 0) return;
+        if (mod) {
+          const line = buf.lines[y];
+          const nx = wordBoundary(line, x, -1);
+          Doc.setLine(buf, y, line.slice(0, nx) + line.slice(x));
+        } else if (x > 0) {
+          const line = buf.lines[y];
+          const a = line[x - 1], b = line[x];
+          const isPair = b !== undefined && (PAIRS[a] === b || (QUOTES.has(a) && a === b));
+          Doc.setLine(buf, y, line.slice(0, x - 1) + line.slice(isPair ? x + 1 : x));
+        } else {
+          const prev = buf.lines[y - 1];
+          Doc.splice(buf, y - 1, 2, [prev + buf.lines[y]]);
+        }
+      });
+      clampSel();
+      afterEdit();
+      return;
+    }
     const { x, y } = head();
     if (x === 0 && y === 0) return;
     pushUndo();
@@ -1508,6 +1616,21 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
   function del() {
     const buf = active;
     if (selText()) { pushUndo(); insertText(''); return; }
+    // Multi-cursor: process all cursors
+    if (st.cursors.length > 1) {
+      pushUndo();
+      editAtAllCursors((x, y) => {
+        const line = buf.lines[y];
+        if (x < line.length) {
+          Doc.setLine(buf, y, line.slice(0, x) + line.slice(x + 1));
+        } else if (y < buf.lines.length - 1) {
+          Doc.splice(buf, y, 2, [line + buf.lines[y + 1]]);
+        }
+      });
+      clampSel();
+      afterEdit();
+      return;
+    }
     const { x, y } = head();
     const line = buf.lines[y];
     if (x === line.length && y === buf.lines.length - 1) return;
@@ -1535,9 +1658,50 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     afterEdit();
   }
 
+  // Get lines touched by any cursor (deduped, sorted)
+  function cursorLines() {
+    const lines = new Set();
+    for (const c of st.cursors) {
+      const [y0, y1] = c.ay <= c.hy ? [c.ay, c.hy] : [c.hy, c.ay];
+      for (let y = y0; y <= y1; y++) lines.add(y);
+    }
+    return [...lines].sort((a, b) => a - b);
+  }
+
   function indentSel(dedent) {
     const buf = active;
     pushUndo();
+    // Multi-cursor: use cursorLines() for deduped line list
+    if (st.cursors.length > 1) {
+      const pad = ' '.repeat(buf.unit);
+      const lines = cursorLines();
+      for (const y of lines) {
+        if (dedent) {
+          const m = buf.lines[y].match(new RegExp(`^ {1,${buf.unit}}`));
+          const n = m ? m[0].length : 0;
+          Doc.setLine(buf, y, buf.lines[y].slice(n));
+        } else {
+          Doc.setLine(buf, y, pad + buf.lines[y]);
+        }
+      }
+      // Remap cursors for column shifts
+      for (let i = 0; i < st.cursors.length; i++) {
+        const c = st.cursors[i];
+        if (dedent) {
+          const m = buf.lines[c.hy].match(new RegExp(`^ {1,${buf.unit}}`));
+          const n = m ? m[0].length : 0;
+          c.hx = Math.max(0, c.hx - n);
+          c.ax = Math.max(0, c.ax - n);
+        } else {
+          c.hx += buf.unit;
+          c.ax += buf.unit;
+        }
+      }
+      st.sel = st.cursors[st.cursors.length - 1];
+      clampSel();
+      afterEdit();
+      return;
+    }
     const [x0, y0, x1, y1] = ord();
     const pad = ' '.repeat(buf.unit);
     let dHead = 0;
@@ -1893,6 +2057,14 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
       Engine.onGutterClick(active.id);
       return;
     }
+    // Alt+Click to add cursor (no drag)
+    if (e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey) {
+      const p = posFromEvent(e);
+      addCursorAt(p.x, p.y);
+      focus(); paintAll();
+      e.preventDefault();
+      return;
+    }
     dragEnd?.();
     const now = performance.now();
     const same = now - lastClick.t < 400
@@ -1995,6 +2167,14 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     // popup / snippet session keys first: Escape closes the popup before the find widget sees it
     if (acKey(e)) { e.preventDefault(); e.stopPropagation(); return; }
 
+    // Escape to collapse multi-cursor (after acKey/findKey checks)
+    if (k === 'Escape' && st.cursors.length > 1) {
+      collapseToPrimary();
+      paintAll();
+      e.preventDefault();
+      return;
+    }
+
     if (findKey(e)) { /* find widget shortcut */ }
     else if (mod && e.shiftKey && (k === 'z' || k === 'Z')) { redo(); e.stopPropagation(); }   // redo wins over zen while editing
     else if (mod && !e.shiftKey && (k === 'z' || k === 'Z')) undo();
@@ -2034,12 +2214,56 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
   });
 
   on(ta, 'copy', (e) => {
+    // Multi-cursor: copy only if all selections are identical
+    if (st.cursors.length > 1) {
+      let t = null;
+      for (const c of st.cursors) {
+        const [ax, ay, hx, hy] = c.ay <= c.hy && (c.ay < c.hy || c.ax <= c.hx)
+          ? [c.ax, c.ay, c.hx, c.hy]
+          : [c.hx, c.hy, c.ax, c.ay];
+        if (ay !== hy) { t = null; break; } // Multi-line selections: copy nothing
+        const line = active.lines[ay];
+        const selT = line.slice(ax, hx);
+        if (t === null) t = selT;
+        else if (t !== selT) { t = null; break; }
+      }
+      if (t) { e.clipboardData.setData('text/plain', t); e.preventDefault(); }
+      return;
+    }
     const t = selText();
     if (!t) return;
     e.clipboardData.setData('text/plain', t);
     e.preventDefault();
   });
   on(ta, 'cut', (e) => {
+    // Multi-cursor: cut only if all selections are identical
+    if (st.cursors.length > 1) {
+      let t = null;
+      for (const c of st.cursors) {
+        const [ax, ay, hx, hy] = c.ay <= c.hy && (c.ay < c.hy || c.ax <= c.hx)
+          ? [c.ax, c.ay, c.hx, c.hy]
+          : [c.hx, c.hy, c.ax, c.ay];
+        if (ay !== hy) { t = null; break; }
+        const line = active.lines[ay];
+        const selT = line.slice(ax, hx);
+        if (t === null) t = selT;
+        else if (t !== selT) { t = null; break; }
+      }
+      if (t) {
+        e.clipboardData.setData('text/plain', t);
+        e.preventDefault();
+        acClose(); snipEnd();
+        pushUndo();
+        // Delete selection at each cursor
+        editAtAllCursors((x, y) => {
+          const line = active.lines[y];
+          Doc.setLine(active, y, line.slice(0, x) + line.slice(x + t.length));
+        });
+        clampSel();
+        afterEdit();
+      }
+      return;
+    }
     const t = selText();
     if (!t) return;
     e.clipboardData.setData('text/plain', t);
@@ -2054,7 +2278,19 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     e.preventDefault();
     acClose(); snipEnd();
     pushUndo();
-    insertText(t.replace(/\r\n?/g, '\n'));
+    // Multi-cursor: N lines to N cursors if counts match
+    const lines = t.replace(/\r\n?/g, '\n').split('\n');
+    if (st.cursors.length > 1 && lines.length === st.cursors.length) {
+      // Distribute line i to cursor i (sorted top-to-bottom)
+      const sorted = [...st.cursors].sort((a, b) => a.hy - b.hy || a.hx - b.hx);
+      for (let i = 0; i < sorted.length; i++) {
+        insertTextAt(sorted[i].hx, sorted[i].hy, lines[i]);
+      }
+      clampSel();
+      afterEdit();
+    } else {
+      insertText(t.replace(/\r\n?/g, '\n'));
+    }
   });
   // index of the match that is exactly the current selection, else -1
   function fSelIdx() {
