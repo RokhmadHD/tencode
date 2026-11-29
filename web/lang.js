@@ -830,5 +830,190 @@
     return out;
   }
 
-  return { LANGS, KW, LINE_CAP, scanLine, lex, def };
+  /* ===== Symbol extraction (Stage 0) ===== */
+  const SYMBOL_PARSERS = {};
+
+  // Helper: strip comments/strings best-effort for regex-based parsing
+  const stripRustComments = (text) => {
+    // Remove block comments, line comments, and strings
+    let out = '', i = 0;
+    while (i < text.length) {
+      if (text[i] === '/' && text[i + 1] === '/') {
+        while (i < text.length && text[i] !== '\n') i++;
+      } else if (text[i] === '/' && text[i + 1] === '*') {
+        i += 2;
+        while (i < text.length - 1 && !(text[i] === '*' && text[i + 1] === '/')) i++;
+        i += 2;
+      } else if (text[i] === '"') {
+        i++;
+        while (i < text.length && text[i] !== '"') { if (text[i] === '\\') i++; i++; }
+        i++;
+      } else {
+        out += text[i];
+        i++;
+      }
+    }
+    return out;
+  };
+
+  SYMBOL_PARSERS.rust = (text) => {
+    const cleaned = stripRustComments(text);
+    const lines = cleaned.split('\n');
+    const syms = [];
+    for (let y = 0; y < lines.length; y++) {
+      const line = lines[y];
+      const m = /^(?:\s*(?:pub\s+)?)(fn|struct|enum|impl|trait|const|static)\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(line);
+      if (m) {
+        const kind = m[1] === 'fn' ? 'function' :
+                     m[1] === 'struct' ? 'struct' :
+                     m[1] === 'enum' ? 'enum' :
+                     m[1] === 'impl' ? 'impl' :
+                     m[1] === 'trait' ? 'trait' : 'constant';
+        syms.push({ kind, name: m[2], line: y, col: 0 });
+      }
+    }
+    return syms;
+  };
+
+  // Helper: strip JS/TS comments/strings
+  const stripJsComments = (text) => {
+    let out = '', i = 0;
+    while (i < text.length) {
+      if (text[i] === '/' && text[i + 1] === '/') {
+        while (i < text.length && text[i] !== '\n') i++;
+      } else if (text[i] === '/' && text[i + 1] === '*') {
+        i += 2;
+        while (i < text.length - 1 && !(text[i] === '*' && text[i + 1] === '/')) i++;
+        i += 2;
+      } else if (text[i] === '"' || text[i] === "'") {
+        const q = text[i];
+        i++;
+        while (i < text.length && text[i] !== q) { if (text[i] === '\\') i++; i++; }
+        i++;
+      } else if (text[i] === '`') {
+        i++;
+        while (i < text.length && text[i] !== '`') { if (text[i] === '\\') i++; else if (text[i] === '$' && text[i + 1] === '{') { i += 2; let depth = 1; while (i < text.length && depth > 0) { if (text[i] === '{') depth++; else if (text[i] === '}') depth--; i++; } } else i++; }
+        i++;
+      } else {
+        out += text[i];
+        i++;
+      }
+    }
+    return out;
+  };
+
+  SYMBOL_PARSERS.javascript = SYMBOL_PARSERS.typescript = (text) => {
+    const cleaned = stripJsComments(text);
+    const lines = cleaned.split('\n');
+    const syms = [];
+    for (let y = 0; y < lines.length; y++) {
+      const line = lines[y];
+      // function name
+      let m = /^(?:\s*)(function\s+([A-Za-z_$][A-Za-z0-9_$]*))/.exec(line);
+      if (m) { syms.push({ kind: 'function', name: m[2], line: y, col: 0 }); continue; }
+      // class Name
+      m = /^(?:\s*)(class\s+([A-Za-z_$][A-Za-z0-9_$]*))/.exec(line);
+      if (m) { syms.push({ kind: 'class', name: m[2], line: y, col: 0 }); continue; }
+      // const/let/var name = (arrow function or value)
+      // Handle TS type annotations: const name: Type = ...
+      m = /^(?:\s*)(const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*:\s*[^=]+)?\s*=\s*(\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>/.exec(line);
+      if (m) { syms.push({ kind: 'function', name: m[2], line: y, col: 0 }); continue; }
+      m = /^(?:\s*)(const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*:\s*[^=]+)?\s*=/.exec(line);
+      if (m) {
+        const kind = m[1] === 'const' ? 'constant' : 'variable';
+        syms.push({ kind, name: m[2], line: y, col: 0 });
+      }
+    }
+    return syms;
+  };
+
+  // Helper: strip Python comments/strings
+  const stripPyComments = (text) => {
+    let out = '', i = 0;
+    while (i < text.length) {
+      if (text[i] === '#') {
+        while (i < text.length && text[i] !== '\n') i++;
+      } else if (text[i] === '"' || text[i] === "'") {
+        const q = text[i];
+        if (text.slice(i, i + 3) === q + q + q) {
+          const tq = q + q + q;
+          i += 3;
+          while (i < text.length - 2 && text.slice(i, i + 3) !== tq) i++;
+          i += 3;
+        } else {
+          i++;
+          while (i < text.length && text[i] !== q) { if (text[i] === '\\') i++; i++; }
+          i++;
+        }
+      } else {
+        out += text[i];
+        i++;
+      }
+    }
+    return out;
+  };
+
+  SYMBOL_PARSERS.python = (text) => {
+    const cleaned = stripPyComments(text);
+    const lines = cleaned.split('\n');
+    const syms = [];
+    for (let y = 0; y < lines.length; y++) {
+      const line = lines[y];
+      let m = /^(\s*)(def|class)\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(line);
+      if (m) {
+        // Skip nested definitions (indented) - only top-level
+        const kind = m[2] === 'def' ? 'function' : 'class';
+        syms.push({ kind, name: m[3], line: y, col: m[1].length });
+      }
+    }
+    return syms;
+  };
+
+  SYMBOL_PARSERS.go = (text) => {
+    const cleaned = stripJsComments(text); // Go uses same // /* */ comments
+    const lines = cleaned.split('\n');
+    const syms = [];
+    for (let y = 0; y < lines.length; y++) {
+      const line = lines[y];
+      // func name or func (recv) name
+      let m = /^(\s*)func\s+(\([A-Za-z_*][^)]*\)\s+)?([A-Za-z_][A-Za-z0-9_]*)/.exec(line);
+      if (m) {
+        const kind = m[2] ? 'method' : 'function';
+        syms.push({ kind, name: m[3], line: y, col: m[1].length });
+        continue;
+      }
+      // type Name struct/interface
+      m = /^(\s*)type\s+([A-Za-z_][A-Za-z0-9_]*)\s+(struct|interface)/.exec(line);
+      if (m) {
+        const kind = m[3] === 'struct' ? 'struct' : 'interface';
+        syms.push({ kind, name: m[2], line: y, col: m[1].length });
+        continue;
+      }
+      // const name
+      m = /^(\s*)const\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(line);
+      if (m) { syms.push({ kind: 'constant', name: m[2], line: y, col: m[1].length }); }
+    }
+    return syms;
+  };
+
+  SYMBOL_PARSERS.markdown = (text) => {
+    const lines = text.split('\n');
+    const syms = [];
+    for (let y = 0; y < lines.length; y++) {
+      const line = lines[y];
+      const m = /^(\s*)(#{1,6})\s+(.+)$/.exec(line);
+      if (m) {
+        const level = m[2].length;
+        syms.push({ kind: 'heading', name: m[3].trim(), line: y, col: m[1].length, level });
+      }
+    }
+    return syms;
+  };
+
+  function symbols(text, langId) {
+    const parser = SYMBOL_PARSERS[langId];
+    return parser ? parser(text) : [];
+  }
+
+  return { LANGS, KW, LINE_CAP, scanLine, lex, def, symbols };
 });

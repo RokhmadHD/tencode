@@ -240,7 +240,19 @@ File: `index.html`, `tokens.css`, `layout.css`, `components.css`, `engine.js`, `
 
 ---
 
-## Roadmap Fase 14–20 (draft 2026-11-22)
+---
+
+## Fase 14 — File watcher & auto-reload
+- [x] **14.1 Backend** — `src-tauri/src/watch_util.rs`: `WatchState`, `should_skip`, `record_write`, debounce loop (300 ms, early flush 50 ms @ 10 events, overflow @ 1000). Commands `watch_start`, `watch_stop`, `watch_suppress` (tanpa `pub`, terdaftar di `generate_handler!`). Lifecycle: `.manage(WatchState)`, stop di `WindowEvent::Destroyed` + `RunEvent::Exit`.
+- [x] **14.2 Frontend** — `suppressWatch` (preSuppress pattern), `onWatchBatch`, `processModified`, `processRemoved`, `showConflictNotice`, `fullRescan`. Hook `Engine.onSaved`. Zen mode: `zenPending` flag, rescan on exit.
+- [x] **14.3 Self-write suppression** — Frontend timestamp < 500 ms + backend mtime (backend mtime check tidak di-wire, race window diterima).
+- [x] **14.4 Uji** — `cargo test --lib` 65 lulus (4 baru); `node --check` OK; JS tests OK (1 pre-existing failure di shortcutstest.js).
+- [ ] **14.5 Verifikasi GUI** — belum dijalankan di `cargo tauri dev`.
+- Catatan: `notify` 9.0 dengan `macos_fsevent`; close order = `Engine.closeUnder` dulu, lalu `Split.closeUnder`; dialog konflik satu per satu; browser mode = semua no-op.
+
+---
+
+## Roadmap Fase 15–20 (draft 2026-11-22)
 
 Urutan menurut nilai/riskio: yang menyentuh engine ditaruh lebih awal supaya regresi terlihat saat masih dekat Fase 9; pekerjaan isolir (preview, packaging) di akhir. Tiap fase mendapat spec `.kiro/specs/<nama>/` (design.md + tasks.md) sebelum mulai — design mengikuti gaya spec lama: "Verified integration points (current code)" dengan nomor baris yang dicek saat itu.
 
@@ -258,9 +270,15 @@ Urutan menurut nilai/riskio: yang menyentuh engine ditaruh lebih awal supaya reg
 - [x] **14.8 Frontend — conflict dialog** — `processModified` reload buffer bersih, return 'conflict' untuk dirty; `processRemoved` close clean; `showConflictNotice` dialog confirm (OK = reload, Cancel = keep dirty), force reload dirty via close + reopen.
 - [x] **14.9 Frontend — Zen mode** — `toggleZen` dipatch: jika exit Zen dan `zenPending`, panggil `fullRescan`; listener `watch://batch` set `zenPending = true` dan return saat `state.zen`.
 - [x] **14.10 Uji** — `cargo test --lib` 65 lulus (termasuk watch_util tests), `node --check` lulus, JS tests lulus (shortcutstest.js punya failure pre-existing).
-- [ ] **14.11 Verifikasi GUI** — belum dijalankan di `cargo tauri dev`.
+- [ ] **14.11 Verifikasi GUI** — belum dijalankan di `cargo tauri dev` (butuh display interaktif).
+  - Unit tests: 65/65 PASS; JS syntax: PASS; build: PASS
+  - Code paths verified against design (6 scenarios documented)
+  - Issues found: (LOW) dead code mtime check tidak di-wire, (MEDIUM) confirm() sync blocking
+  - Manual steps: `.agents/tasks/file-watcher/verification.md`
 - Catatan: `suppressWatch` diekspos via `window.suppressWatch` untuk engine.js; `Engine.open(path, name, lang, text)` signature benar; close order = `Engine.closeUnder` lalu `Split.closeUnder`.
 - **Fase 15 — Multi-kursor.** Array seleksi per view (buffer tetap satu `Doc`): Alt+Click tambah kursor, Ctrl+D kemunculan berikut, Ctrl+Shift+L semua kemunculan di seleksi, column selection (Shift+Alt+drag), Esc kembali satu kursor; satu langkah undo per aksi; batas kursor (mis. 200) dan guard file besar. Kerja engine terbesar sejak Fase 9 — spec harus inventaris semua jalur seleksi tunggal yang kini per-array (find, autocomplete popup anchor, bracket matching, line cmds).
+  - **Status:** Design spec written (`.kiro/specs/multi-cursor/design.md`, `tasks.md`). 3 HIGH + 6 MEDIUM findings from design review addressed.
+  - **Ready for implementation.**
 - **Fase 16 — Navigasi simbol.** Outline per file dari parser regex per bahasa (tanpa tree-sitter): panel outline + Ctrl+Shift+O go-to-symbol (file aktif), Ctrl+G go-to-line, riwayat navigasi Alt+←/→ (posisi caret dianjurkan sebelum lompat) dan Ctrl+Tab MRU antar tab.
 - **Fase 17 — Format & pengaturan.** Format Document memanggil formatter eksternal per bahasa (rustfmt, prettier, black, gofmt, clang-format) dengan deteksi binary di PATH dan hanya seluruh file (tanpa format-seleksi); dukungan `.editorconfig` (indent style/size, final newline, trim trailing); `settings.json` per root (font size, tab size, wrap, tema, opsi autocomplete) menggantikan localStorage terpencar; line ending LF/CRLF per buffer + indikator status bar + konversi.
 - **Fase 18 — Preview.** Markdown preview live di grup sebelah (renderer markdown murni di-vendor, tanpa npm; highlight pakai `Lang.lex`, link diblokir tanpa jaringan), sinkron scroll kasar; preview gambar (PNG/JPG/SVG/GIF/WebP < 8 MiB) dan biner kecil sebagai tab read-only.
@@ -268,3 +286,10 @@ Urutan menurut nilai/riskio: yang menyentuh engine ditaruh lebih awal supaya reg
 - **Fase 20 — Rilis & hardening.** Tulis file atomik (tmp + rename) untuk write_file/project_replace/session; `cargo tauri build` (deb/AppImage) + ikon final; audit memori (buka 20 file 10k baris), lap per fase; CHANGELOG + versi 0.1.0; daftar shortcut final di Settings (yang sempat ditunda sejak 5.6).
 
 Bukan dalam 13–20 (kandidat pasca-rilis): LSP (diagnostic/hover/go-def), debugger, remote/SSH, sistem plugin, build task runner.
+
+---
+
+## Fase 16 — Navigasi simbol
+
+- [x] **16.0 Stage 0 — Symbol extraction core** — `web/lang.js`: fungsi `Lang.symbols(text, langId)` dan parser regex untuk Rust, JS/TS, Python, Go, Markdown. `tools/symboltest.js` 19 cek lulus. Semua tool tests hijau (langtest: 42, completetest: 192, splittest: 39, synctest: 5, rendertest: 926381).
+  - Hasil: `.agents/tasks/symbol-nav/verification.md`
