@@ -134,6 +134,7 @@
       <button class="rail-btn" data-view="explorer" data-tip="Explorer" aria-label="Explorer"><svg class="icon"><use href="#i-files"/></svg></button>
       <button class="rail-btn" data-view="search" data-tip="Search" aria-label="Search"><svg class="icon"><use href="#i-search"/></svg></button>
       <button class="rail-btn" data-view="git" data-tip="Source Control" aria-label="Source Control"><svg class="icon"><use href="#i-git-branch"/></svg></button>
+      <button class="rail-btn" data-view="outline" data-tip="Outline" aria-label="Outline"><svg class="icon"><use href="#i-hash"/></svg></button>
       <button class="rail-btn" data-view="ext" data-tip="Extensions" aria-label="Extensions"><svg class="icon"><use href="#i-blocks"/></svg></button>
       <span class="rail-spacer"></span>
       <button class="rail-btn" data-view="settings" data-tip="Settings" aria-label="Settings" aria-haspopup="menu" aria-expanded="false" aria-controls="gear-menu"><svg class="icon"><use href="#i-gear"/></svg></button>
@@ -350,6 +351,12 @@
             <div class="sr-empty" id="git-empty" hidden>No changes</div>
           </div>
           <div class="tree-toast" role="status" hidden></div>
+        </div>
+
+        <!-- Outline -->
+        <div class="side-view" data-sv="outline">
+          <div class="side-head has-acts"><span class="sh-label">Outline</span><span class="head-acts"><button type="button" class="head-act" data-hact="toggleOutline" aria-label="Close Outline" title="Close Outline"><svg class="icon"><use href="#i-x"/></svg></button></span></div>
+          <div class="outline-body" id="outline-body"></div>
         </div>
 
         <!-- Extensions -->

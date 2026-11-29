@@ -223,51 +223,42 @@ Rules: no Rust changes, no commit, no new dependency, absolute paths in commands
 
 ## Stage 5: Outline panel
 
-- [ ] **5.1 Add outline panel DOM in `web/index.html`.** Add inside `#sidebar`:
-  ```html
-  <div id="outline-panel" class="panel" hidden>
-    <div class="panel-header">
-      <span>Outline</span>
-      <button class="panel-close" data-act="toggle-outline">×</button>
-    </div>
-    <div class="outline-body"></div>
-  </div>
-  ```
-  - Verification: DOM exists (hidden).
+- [x] **5.1 Add outline panel DOM in `web/index.html`.** Add inside `#sidebar`:
+  - Added `<div class="side-view" data-sv="outline">` with header and body
+  - Verification: DOM exists.
 
-- [ ] **5.2 Add outline panel styles in `web/components.css`.** Style:
-  - `.panel` base
-  - `.panel-header`
+- [x] **5.2 Add outline panel styles in `web/components.css`.** Style:
   - `.outline-body` (scrollable)
+  - `.outline-empty` (empty state)
   - `.outline-item` (symbol row)
+  - `.outline-kind`, `.outline-name`, `.outline-line`
   - Verification: Styles applied.
 
-- [ ] **5.3 Implement `renderOutline()` in `web/app.js`.** 
+- [x] **5.3 Implement `renderOutline()` in `web/app.js`.** 
   - Get active buffer
   - Call `Lang.symbols()`
-  - Render list of symbols
-  - Click handler to jump
+  - Render list of symbols (textContent only, no innerHTML)
+  - Click handler to jump via `Engine.reveal()`
   - Verification: Symbols appear in panel.
 
-- [ ] **5.4 Implement `toggleOutline()` in `web/app.js`.** 
-  - Toggle `hidden` on `#outline-panel`
-  - Update rail icon state
+- [x] **5.4 Implement `toggleOutline()` in `web/app.js`.** 
+  - Shows outline view or toggles sidebar
   - Verification: Toggle works.
 
-- [ ] **5.5 Update outline on tab change.** In `onChange`:
-  - Call `renderOutline()`
+- [x] **5.5 Update outline on tab change.** In `onChange`:
+  - Added `scheduleOutlineUpdate()` with 150ms debounce
   - Verification: Outline updates when switching tabs.
 
-- [ ] **5.6 Update outline on save.** Hook `Engine.onSaved`:
-  - If saved buffer is active, call `renderOutline()`
+- [x] **5.6 Update outline on save.** Hook `Engine.onSaved`:
+  - Added outline update in `gutterSaved()` for active buffer
   - Verification: Outline updates after save.
 
-- [ ] **5.7 Add outline toggle to palette and rail.** 
-  - Palette: "View: Toggle Outline"
-  - Rail: icon button (list icon)
+- [x] **5.7 Add outline toggle to palette and rail.** 
+  - Palette: "View: Toggle Outline" command
+  - Rail: hash icon button (`data-view="outline"`)
   - Verification: Toggle from palette and rail.
 
-- [ ] **5.8 Check:** Toggle outline; symbols appear; click to jump; updates on tab change.
+- [x] **5.8 Check:** Toggle outline; symbols appear; click to jump; updates on tab change.
 
 ## Stage 6: Integration and testing
 

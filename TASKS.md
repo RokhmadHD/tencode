@@ -305,6 +305,9 @@ Bukan dalam 13–20 (kandidat pasca-rilis): LSP (diagnostic/hover/go-def), debug
 - [x] **16.4 Stage 4 — Tab MRU (Ctrl+Tab)** — State `tabMRU = []`, update di `onChange`, remove di `closeTab`, rekey di `rekeyTab` dan `fileRename`. Fungsi `switchToPrevTab` (Ctrl+Tab) dan `switchToNextTab` (Ctrl+Shift+Tab). Shortcuts terdaftar di KB. Palette commands "Switch to Previous Tab" / "Switch to Next Tab". Semua tool tests hijau (shortcutstest: 43 entries, 7 groups, 43 KB keys).
   - Hasil: `.agents/tasks/symbol-navigation/stage4-verification.md`
 
+- [x] **16.5 Stage 5 — Outline panel** — `web/index.html`: DOM `side-view[data-sv="outline"]` dengan header dan body, rail button `data-view="outline"` (hash icon). `web/components.css`: styles `.outline-body`, `.outline-item`, `.outline-kind`, `.outline-name`, `.outline-line`. `web/layout.css`: visibility rule untuk sidebar view. `web/app.js`: `renderOutline()` dengan `Lang.symbols()`, `scheduleOutlineUpdate()` dengan 150ms debounce, `toggleOutline()`, hooks di `onChange` dan `gutterSaved()`, palette command "Toggle Outline". Semua tool tests hijau (splittest: 39, synctest: 5, termtest: 8, shortcutstest: 43 entries, symboltest: 19).
+  - Hasil: `.agents/tasks/symbol-navigation-s5/verification.md`
+
 - [x] **16.1 Stage 1 — Go to Line (Ctrl+G)** — `web/app.js`: palette mode `line` (placeholder "Go to line…"), parsing "123" atau "123:45" (1-based), Ctrl+G shortcut, `Engine.reveal(line, col)` untuk lompat. Semua tool tests hijau (splittest: 39, synctest: 5, termtest: 8, shortcutstest: 38 KB keys, symboltest: 19). `node --check web/app.js web/engine.js` lulus.
   - Icon `i-hash` ditambahkan ke `web/index.html`.
   - Palette command "Go to Line…" dengan shortcut `Ctrl+G` / `⌘ G`.

@@ -1014,6 +1014,7 @@ if (ctxMenu) {
     e.stopPropagation();
     const act = b.dataset.hact;
     if (act === 'openFolder') { openFolder(); return; }
+    if (act === 'toggleOutline') { toggleOutline(); return; }
     if (!fileReady() || closeInput) return;
     FILE_ACTIONS[act]?.();
   }));
@@ -1154,6 +1155,7 @@ const COMMANDS = [
   { g: 'View', icon: 'i-command', t: 'Command Palette', d: 'Run any command', k: 'paletteSP', act: 'noop' },
   { g: 'View', icon: 'i-search', t: 'Quick Open…', d: 'Go to file', k: 'files', act: 'quickOpen' },
   { g: 'View', icon: 'i-files', t: 'Toggle Sidebar', d: 'Show or hide the file tree', k: 'sidebar', act: 'toggleSidebar' },
+  { g: 'View', icon: 'i-hash', t: 'Toggle Outline', d: 'Show or hide the symbol outline', act: 'toggleOutline' },
   { g: 'View', icon: 'i-zap', t: 'Toggle Zen Mode', d: 'Editor only — the chrome disappears', k: 'zen', act: 'toggleZen' },
   { g: 'View', icon: 'i-terminal', t: 'Toggle Terminal', d: 'Show or hide the bottom panel', k: 'terminal', act: 'togglePanel' },
   { g: 'View', icon: 'i-search', t: 'Search in Project', d: 'Find text across files', k: 'search', act: 'showSearch' },
@@ -1411,6 +1413,7 @@ const ACTIONS = {
   prevTab: switchToPrevTab,
   nextTab: switchToNextTab,
   toggleSidebar,
+  toggleOutline,
   toggleZen,
   togglePanel,
   showSearch: () => showView('search'),
@@ -2159,6 +2162,8 @@ function gutterSaved(id) {
     if (need.length) refreshGit({ keep: true });
     if (have.length) refreshBases({ ids: have }).catch(() => {});
   }, 400);
+  // Update outline on save for active buffer
+  if (id === window.Split?.activeId?.()) scheduleOutlineUpdate();
 }
 
 // click on a marker: open that file's diff (id comes from the clicked view, not from the active tab)
@@ -2566,6 +2571,91 @@ function switchToNextTab() {
   const next = mru[mru.length - 1];
   if (state.screen !== 'editor') setScreen('editor');
   activateTab(next);
+}
+
+/* ------------------------------------------------------- outline panel */
+
+let outlineDebounceTimer = null;
+const OUTLINE_DEBOUNCE_MS = 150;
+
+// Render outline panel with symbols from active buffer
+function renderOutline() {
+  const body = $('#outline-body');
+  if (!body) return;
+  body.textContent = '';
+
+  // Check if we have an active buffer
+  const activeId = window.Split?.activeId?.();
+  if (!activeId) {
+    body.appendChild(el('<div class="outline-empty">No file open</div>'));
+    return;
+  }
+
+  // Get buffer content and language
+  const st = window.Engine?.stats;
+  if (!st) {
+    body.appendChild(el('<div class="outline-empty">No file open</div>'));
+    return;
+  }
+
+  const lines = st.docLines(activeId);
+  if (!lines || lines.length === 0) {
+    body.appendChild(el('<div class="outline-empty">Empty file</div>'));
+    return;
+  }
+
+  // Determine language from file path
+  const lang = window.Engine?.langLabel?.(activeId) || 'plain';
+  const langId = lang.toLowerCase().replace(/[^a-z]/g, '');
+
+  // Get symbols
+  const symbols = window.Lang?.symbols?.(lines.join('\n'), langId) || [];
+  if (symbols.length === 0) {
+    body.appendChild(el('<div class="outline-empty">No symbols found</div>'));
+    return;
+  }
+
+  // Render symbol list (textContent only, no innerHTML with file data)
+  const frag = document.createDocumentFragment();
+  symbols.forEach((s) => {
+    const kindLabel = s.kind === 'function' ? 'fn' : s.kind === 'method' ? 'fn' : s.kind === 'class' ? 'C' : s.kind === 'struct' ? 'S' : s.kind === 'enum' ? 'E' : s.kind === 'constant' ? 'K' : s.kind === 'variable' ? 'v' : s.kind === 'heading' ? 'H' : '•';
+    const item = el(`<div class="outline-item" role="button" tabindex="0"><span class="outline-kind"></span><span class="outline-name"></span><span class="outline-line"></span></div>`);
+    item.querySelector('.outline-kind').textContent = kindLabel;
+    item.querySelector('.outline-name').textContent = s.name;
+    item.querySelector('.outline-line').textContent = s.line + 1;
+    item.dataset.line = s.line + 1;
+    item.dataset.col = s.col + 1;
+    item.addEventListener('click', () => {
+      const line = Number(item.dataset.line);
+      const col = Number(item.dataset.col);
+      pushNavHistory(activeId, line, col);
+      window.Engine?.reveal(line, col);
+    });
+    item.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        item.click();
+      }
+    });
+    frag.appendChild(item);
+  });
+  body.appendChild(frag);
+}
+
+// Schedule outline update with debounce (called on tab change / save)
+function scheduleOutlineUpdate() {
+  clearTimeout(outlineDebounceTimer);
+  outlineDebounceTimer = setTimeout(renderOutline, OUTLINE_DEBOUNCE_MS);
+}
+
+// Toggle outline panel visibility
+function toggleOutline() {
+  if (state.view !== 'outline') {
+    showView('outline');
+    renderOutline();
+  } else {
+    toggleSidebar();
+  }
 }
 
 async function submitBranchName() {
@@ -3481,6 +3571,7 @@ window.Split?.init({
     apply();
     restoreTreeMarks();
     scheduleSessionSave();
+    scheduleOutlineUpdate();  // update outline on tab change
   },
 });
 if (TAURI) {

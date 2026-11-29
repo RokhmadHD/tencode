@@ -138,7 +138,8 @@ body {
 .sidebar[data-view="explorer"] .side-view[data-sv="explorer"],
 .sidebar[data-view="search"]  .side-view[data-sv="search"],
 .sidebar[data-view="git"]     .side-view[data-sv="git"],
-.sidebar[data-view="ext"]     .side-view[data-sv="ext"] { display: flex; }
+.sidebar[data-view="ext"]     .side-view[data-sv="ext"],
+.sidebar[data-view="outline"] .side-view[data-sv="outline"] { display: flex; }
 
 /* ---------- resizers ---------- */
 .resizer { position: relative; z-index: 5; }
