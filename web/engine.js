@@ -47,6 +47,7 @@
   const READONLY_LINES = 100000;
   const FIND_DEBOUNCE = 100, FIND_DEBOUNCE_BIG = 250;   // ms; the long one applies above INDEX_HARD lines
   const UNDO_BUDGET = 3000000;                          // total snapshot lines kept in one undo stack
+  const CURSOR_LIMIT = 200;                             // maximum cursors in multi-cursor mode
   const PAD_TOP = 10, PAD_BOTTOM = 120;   // the old .code padding, now explicit geometry
   const NOTICE_H = 28;                    // height of the in-flow .ed-notice bar (components.css)
   const MAX_BRK_SCAN = 5000;              // lines scanned in each direction for the bracket match
@@ -492,8 +493,11 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     let s = buf.vs.get(vid);
     if (!s) {
       const src = from ? buf.vs.get(from) : null;
+      const sel = { ...(src ? src.sel : buf.sel0) };
       s = {
-        sel: { ...(src ? src.sel : buf.sel0) }, goalCol: null,
+        sel, goalCol: null,
+        cursors: [{ ...sel }],  // multi-cursor array, primary is last
+        columnMode: null,       // { anchorX, anchorY, goalX } when in column selection mode
         scrollTop: src ? src.scrollTop : null, scrollLeft: src ? src.scrollLeft : null, noticeOff: false,
         seen: -1,                                       // last Doc seq this view rendered (forces a rebind)
         mapped: src ? src.mapped : buf.doc.seq,         // last Doc seq its selection was remapped through
@@ -502,10 +506,16 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     }
     if (s.mapped !== buf.doc.seq) {   // edits made through other views while this one showed another buffer
       const recs = Doc.since(buf, s.mapped);
-      if (recs && recs.length) { s.sel = ViewSync.mapSelRecs(s.sel, recs, buf.lines); s.goalCol = null; }
+      if (recs && recs.length) {
+        s.sel = ViewSync.mapSelRecs(s.sel, recs, buf.lines);
+        // Remap all cursors through Doc records
+        s.cursors = s.cursors.map(c => ViewSync.mapSelRecs(c, recs, buf.lines));
+        s.goalCol = null;
+      }
       s.mapped = buf.doc.seq;
     }
     clampSelObj(s.sel, buf.lines);
+    clampCursors(s, buf.lines);
     return s;
   }
 
@@ -1113,7 +1123,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
       surface.scrollTop = M.sTop;
       surface.scrollLeft = M.sLeft;
     }
-    if ((f & FL.CARET) && view === activeView && Engine.onSel) Engine.onSel({ line: st.sel.hy + 1, col: st.sel.hx + 1 });   // status bar follows the focused group only
+    if ((f & FL.CARET) && view === activeView && Engine.onSel) Engine.onSel({ line: st.sel.hy + 1, col: st.sel.hx + 1, cursorCount: st.cursors.length });   // status bar follows the focused group only
     if (lx.resume < n) bgSchedule(buf);
   }
 
@@ -1167,8 +1177,13 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
   let selUsed = 0;
   function paintSel(a, b) {
     const buf = active;
-    const rects = selRects(st.sel, a, b, (y) => buf.lines[y].length, { cw: M.cw, gw: M.gw, padTop: M.padTop, lh: M.lh });
-    selUsed = setRects(selLayer, selPool, selUsed, rects, 'sel-rect');
+    // Accumulate rects from all cursors
+    const allRects = [];
+    for (const cursor of st.cursors) {
+      const rects = selRects(cursor, a, b, (y) => buf.lines[y].length, { cw: M.cw, gw: M.gw, padTop: M.padTop, lh: M.lh });
+      allRects.push(...rects);
+    }
+    selUsed = setRects(selLayer, selPool, selUsed, allRects, 'sel-rect');
   }
   function clearSel() { for (let i = 0; i < selUsed; i++) selPool[i].remove(); selUsed = 0; }
 
@@ -1247,7 +1262,13 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
 
   /* ---------------------------------------------------------------- edit */
 
-  function snapshot(buf) { return { lines: buf.lines.slice(), sel: { ...st.sel } }; }
+  function snapshot(buf) {
+    return {
+      lines: buf.lines.slice(),
+      cursors: st.cursors.map(c => ({ ...c })),
+      columnMode: st.columnMode ? { ...st.columnMode } : null,
+    };
+  }
 
   function pushUndo(coalesceKey) {
     const buf = active;
@@ -1287,7 +1308,12 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     return [buf.lines[y0].slice(x0), ...mid, buf.lines[y1].slice(0, x1)].join('\n');
   }
 
-  function collapse(x, y) { st.sel = { ax: x, ay: y, hx: x, hy: y }; st.goalCol = null; }
+  function collapse(x, y) {
+    st.sel = { ax: x, ay: y, hx: x, hy: y };
+    st.cursors = [{ ax: x, ay: y, hx: x, hy: y }];
+    st.columnMode = null;
+    st.goalCol = null;
+  }
 
   function clampSel() {
     const s = st.sel;
@@ -1295,6 +1321,59 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     s.hy = Math.min(Math.max(0, s.hy), active.lines.length - 1);
     s.ax = Math.min(Math.max(0, s.ax), active.lines[s.ay].length);
     s.hx = Math.min(Math.max(0, s.hx), active.lines[s.hy].length);
+  }
+
+  // Clamp all cursors to buffer bounds
+  function clampCursors(st, lines) {
+    const last = lines.length - 1;
+    for (const c of st.cursors) {
+      c.ay = Math.min(Math.max(0, c.ay), last);
+      c.hy = Math.min(Math.max(0, c.hy), last);
+      c.ax = Math.min(Math.max(0, c.ax), lines[c.ay].length);
+      c.hx = Math.min(Math.max(0, c.hx), lines[c.hy].length);
+    }
+  }
+
+  // Add cursor at position, clamp, dedupe, enforce CURSOR_LIMIT
+  function addCursorAt(x, y) {
+    if (st.cursors.length >= CURSOR_LIMIT) {
+      showNotice('Maximum ' + CURSOR_LIMIT + ' cursors reached');
+      return false;
+    }
+    const newCursor = { ax: x, ay: y, hx: x, hy: y };
+    // Clamp
+    const last = active.lines.length - 1;
+    newCursor.ay = Math.min(Math.max(0, newCursor.ay), last);
+    newCursor.hy = Math.min(Math.max(0, newCursor.hy), last);
+    newCursor.ax = Math.min(Math.max(0, newCursor.ax), active.lines[newCursor.ay].length);
+    newCursor.hx = Math.min(Math.max(0, newCursor.hx), active.lines[newCursor.hy].length);
+    // Check for duplicate
+    const key = `${newCursor.ax},${newCursor.ay},${newCursor.hx},${newCursor.hy}`;
+    for (const c of st.cursors) {
+      if (`${c.ax},${c.ay},${c.hx},${c.hy}` === key) return false;
+    }
+    snipEnd();
+    st.cursors.push(newCursor);
+    st.sel = st.cursors[st.cursors.length - 1];
+    schedule(FL.SEL | FL.CARET);
+    return true;
+  }
+
+  // Remove cursor at index, ensure at least one remains
+  function removeCursorAt(idx) {
+    if (idx < 0 || idx >= st.cursors.length || st.cursors.length <= 1) return;
+    st.cursors.splice(idx, 1);
+    st.sel = st.cursors[st.cursors.length - 1];
+    schedule(FL.SEL | FL.CARET);
+  }
+
+  // Collapse to single primary cursor
+  function collapseToPrimary() {
+    if (st.cursors.length <= 1) return;
+    st.cursors = [st.cursors[st.cursors.length - 1]];
+    st.columnMode = null;
+    st.sel = st.cursors[0];
+    schedule(FL.SEL | FL.CARET);
   }
 
   // replace the selected range with text; caretOffset puts the caret inside it
@@ -1757,8 +1836,16 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     if (!s) return;
     buf.redo.push(snapshot(buf));
     Doc.replaceAll(buf, s.lines);
-    st.sel = s.sel;
-    clampSel();
+    // Restore cursors from snapshot
+    if (s.cursors) {
+      st.cursors = s.cursors.map(c => ({ ...c }));
+    } else {
+      // Legacy snapshot: create cursors from sel
+      st.cursors = [{ ...s.sel }];
+    }
+    st.columnMode = s.columnMode ? { ...s.columnMode } : null;
+    st.sel = st.cursors[st.cursors.length - 1];
+    clampCursors(st, buf.lines);
     afterEdit();
   }
 
@@ -1769,8 +1856,16 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     if (!s) return;
     buf.undo.push(snapshot(buf));
     Doc.replaceAll(buf, s.lines);
-    st.sel = s.sel;
-    clampSel();
+    // Restore cursors from snapshot
+    if (s.cursors) {
+      st.cursors = s.cursors.map(c => ({ ...c }));
+    } else {
+      // Legacy snapshot: create cursors from sel
+      st.cursors = [{ ...s.sel }];
+    }
+    st.columnMode = s.columnMode ? { ...s.columnMode } : null;
+    st.sel = st.cursors[st.cursors.length - 1];
+    clampCursors(st, buf.lines);
     afterEdit();
   }
 
@@ -2357,7 +2452,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
   /* ------------------------------------------------------- view services */
 
   function paintStatus() {
-    if (active && st && Engine.onSel) Engine.onSel({ line: st.sel.hy + 1, col: st.sel.hx + 1 });
+    if (active && st && Engine.onSel) Engine.onSel({ line: st.sel.hy + 1, col: st.sel.hx + 1, cursorCount: st.cursors.length });
   }
 
   function showNoticeBar() {

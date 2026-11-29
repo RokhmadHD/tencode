@@ -3153,8 +3153,9 @@ if (window.Engine) {
     Engine.onGutterClick = gutterClick;
     Engine.onSaved = gutterSaved;
   }
-  Engine.onSel = ({ line, col }) => {
-    $('#sb-pos span').textContent = `Ln ${line}, Col ${col}`;
+  Engine.onSel = ({ line, col, cursorCount }) => {
+    const text = cursorCount > 1 ? `Ln ${line}, Col ${col} (primary of ${cursorCount})` : `Ln ${line}, Col ${col}`;
+    $('#sb-pos span').textContent = text;
   };
   Engine.onDirty = (id) => window.Split?.markDirty(id);   // every tab of this file, in every group
   // untitled buffers under Tauri ask for a path first, then take the normal save path
