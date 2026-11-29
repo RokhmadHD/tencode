@@ -182,33 +182,33 @@ Rules: no Rust changes, no commit, no new dependency, absolute paths in commands
 
 ## Stage 4: Tab MRU (Ctrl+Tab)
 
-- [ ] **4.1 Add tab MRU state in `web/app.js`.** Add:
+- [x] **4.1 Add tab MRU state in `web/app.js`.** Add:
   ```javascript
   state.tabMRU = [];  // paths in MRU order
   ```
   - Verification: State exists.
 
-- [ ] **4.2 Update MRU on tab activation.** In `onChange` (tab change handler):
+- [x] **4.2 Update MRU on tab activation.** In `onChange` (tab change handler):
   - Get active tab path
   - Remove from MRU if present
   - Push to front
   - Verification: MRU updated on tab switch.
 
-- [ ] **4.3 Remove from MRU on tab close.** In `Split.closeTab`:
+- [x] **4.3 Remove from MRU on tab close.** In `Split.closeTab`:
   - Remove path from MRU
   - Verification: Closed tab removed from MRU.
 
-- [ ] **4.4 Implement `switchToPrevTab()`.** Ctrl+Tab:
+- [x] **4.4 Implement `switchToPrevTab()`.** Ctrl+Tab:
   - If MRU length < 2, no-op
   - Else activate MRU[1] (second most recent)
   - Verification: Ctrl+Tab switches to previous tab.
 
-- [ ] **4.5 Implement `switchToNextTab()`.** Ctrl+Shift+Tab:
+- [x] **4.5 Implement `switchToNextTab()`.** Ctrl+Shift+Tab:
   - If MRU length < 2, no-op
   - Else activate MRU[MRU.length - 1] (oldest)
   - Verification: Ctrl+Shift+Tab cycles.
 
-- [ ] **4.6 Add Ctrl+Tab / Ctrl+Shift+Tab shortcuts.** In keydown handler:
+- [x] **4.6 Add Ctrl+Tab / Ctrl+Shift+Tab shortcuts.** In keydown handler:
   ```javascript
   if (mod && k === 'Tab' && !e.altKey) {
     if (e.shiftKey) switchToNextTab();
@@ -219,7 +219,7 @@ Rules: no Rust changes, no commit, no new dependency, absolute paths in commands
   ```
   - Verification: Shortcuts work.
 
-- [ ] **4.7 Check:** Open 3 tabs; switch between them; Ctrl+Tab goes to previous.
+- [x] **4.7 Check:** Open 3 tabs; switch between them; Ctrl+Tab goes to previous.
 
 ## Stage 5: Outline panel
 

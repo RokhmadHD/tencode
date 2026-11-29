@@ -302,6 +302,9 @@ Bukan dalam 13–20 (kandidat pasca-rilis): LSP (diagnostic/hover/go-def), debug
 - [x] **16.3 Stage 3 — Navigation history (Alt+←/→)** — State `navHistory`/`navIndex` (maks 100 entri), `pushNavHistory` dipanggil saat Go to Line/Symbol dan buka file dari tree/palette, `navBack`/`navForward` untuk navigasi mundur/maju. Shortcuts Alt+Left/Right terdaftar di KB dan passThrough terminal. Palette commands "Go Back" / "Go Forward". Semua tool tests hijau (shortcutstest: 41 entries, 7 groups).
   - Hasil: `.agents/tasks/symbol-navigation/stage3-verification.md`
 
+- [x] **16.4 Stage 4 — Tab MRU (Ctrl+Tab)** — State `tabMRU = []`, update di `onChange`, remove di `closeTab`, rekey di `rekeyTab` dan `fileRename`. Fungsi `switchToPrevTab` (Ctrl+Tab) dan `switchToNextTab` (Ctrl+Shift+Tab). Shortcuts terdaftar di KB. Palette commands "Switch to Previous Tab" / "Switch to Next Tab". Semua tool tests hijau (shortcutstest: 43 entries, 7 groups, 43 KB keys).
+  - Hasil: `.agents/tasks/symbol-navigation/stage4-verification.md`
+
 - [x] **16.1 Stage 1 — Go to Line (Ctrl+G)** — `web/app.js`: palette mode `line` (placeholder "Go to line…"), parsing "123" atau "123:45" (1-based), Ctrl+G shortcut, `Engine.reveal(line, col)` untuk lompat. Semua tool tests hijau (splittest: 39, synctest: 5, termtest: 8, shortcutstest: 38 KB keys, symboltest: 19). `node --check web/app.js web/engine.js` lulus.
   - Icon `i-hash` ditambahkan ke `web/index.html`.
   - Palette command "Go to Line…" dengan shortcut `Ctrl+G` / `⌘ G`.

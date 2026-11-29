@@ -813,6 +813,7 @@ async function fileRename(pathOverride) {
         .filter((id) => id === path || id.startsWith(`${path}/`))
         .forEach((id) => {
           const nid = remapPath(id, path, dest);
+          rekeyTabMRU(id, nid);
           window.Engine?.rekey(id, nid);
           window.Split.rekey(id, nid);
         });
@@ -3137,6 +3138,12 @@ window.addEventListener('keydown', (e) => {
   }
   if (mod && e.shiftKey && key === 'f') { e.preventDefault(); showView('search'); return; }
   if (mod && e.key === ',') { e.preventDefault(); setScreen('settings'); return; }
+  // Ctrl+Tab / Ctrl+Shift+Tab: switch tabs in MRU order (no Alt, editor screen only)
+  if (state.screen === 'editor' && mod && !e.altKey && key === 'tab') {
+    e.preventDefault();
+    if (e.shiftKey) switchToNextTab(); else switchToPrevTab();
+    return;
+  }
   // Ctrl/Cmd+Alt+Arrow: focus the neighbouring group. Chosen because Alt+Up/Down and Shift+Alt+Up/Down are line
   // commands, Ctrl+Shift+Arrow selects words, Alt+Left/Right is history and Ctrl+K is the palette. Desktops that
   // bind it to workspace switching never deliver it (palette entries "Focus Group Left/Right/Up/Down" always work).
