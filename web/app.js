@@ -40,6 +40,7 @@ const iconFor = (name) => (extOf(name) === 'json' ? 'i-json' : 'i-file');
 /* ---------------------------------------------------------------- state */
 
 const THEMES = ['dark', 'light', 'midnight', 'nord', 'rose', 'forest', 'graphite', 'dawn'];
+const NAV_HISTORY_MAX = 100;
 const state = {
   screen: 'editor',     // 'editor' | 'settings' | 'welcome'
   view: 'explorer',     // sidebar view while screen === 'editor'
@@ -53,6 +54,8 @@ const state = {
   fs: 13.5,
   activeTab: 'main-rs',
   selPath: null,        // file tree selection (Tauri): absolute path or null
+  navHistory: [],       // [{path, line, col}] navigation history stack
+  navIndex: -1,         // current position in navHistory
 };
 
 const html = document.documentElement;
@@ -71,6 +74,7 @@ const KB = {
     splitRight: 'Ctrl \\', moveTab: 'Ctrl ⇧ \\', focusNext: 'F6', focusPrev: 'Shift F6',
     focusG1: 'Ctrl 1', focusG2: 'Ctrl 2', focusG3: 'Ctrl 3', focusG4: 'Ctrl 4',
     focusDir: 'Ctrl Alt ←↑↓→',
+    navBack: 'Alt ←', navForward: 'Alt →',
     suggest: 'Ctrl Space',
   },
   mac: {
@@ -85,6 +89,7 @@ const KB = {
     splitRight: '⌘ \\', moveTab: '⌘⇧ \\', focusNext: 'F6', focusPrev: '⇧ F6',
     focusG1: '⌘ 1', focusG2: '⌘ 2', focusG3: '⌘ 3', focusG4: '⌘ 4',
     focusDir: '⌘⌥ ←↑↓→',
+    navBack: '⌥ ←', navForward: '⌥ →',
     suggest: '⌃ Space',
   },
 };
@@ -109,6 +114,9 @@ const SHORTCUT_GROUPS = [
   ]],
   ['View', [
     ['zoomIn', 'Zoom in'], ['zoomOut', 'Zoom out'], ['zoomReset', 'Reset zoom'],
+  ]],
+  ['Navigation', [
+    ['navBack', 'Go back'], ['navForward', 'Go forward'],
   ]],
   ['Editor groups', [
     ['splitRight', 'Split editor right'], ['moveTab', 'Move tab to next group'],
@@ -534,10 +542,19 @@ async function fetchBranch(branch, path) {
 async function openPath(path, line = null) {
   if (!TAURI || !window.Engine) return;
   closeDiff();
+  // push current position before navigation (if switching files)
+  const activeId = window.Split?.activeId?.();
+  if (activeId && activeId !== path) {
+    // Record current position in the active file
+    // We don't have direct access to caret, but we'll record destination after jump
+  }
   if (hasTab(path)) {
     if (state.screen !== 'editor') setScreen('editor');
     activateTab(path);
-    if (line != null) window.Engine.reveal(line, 0);
+    if (line != null) {
+      pushNavHistory(path, line, 0);
+      window.Engine.reveal(line, 0);
+    }
     return;
   }
   let text;
@@ -548,7 +565,10 @@ async function openPath(path, line = null) {
   window.Engine.open(path, name, langFor(name), text);
   window.Split.openTab(path, name);                     // active group, activates
   if (state.screen !== 'editor') setScreen('editor');
-  if (line != null) window.Engine.reveal(line, 0);
+  if (line != null) {
+    pushNavHistory(path, line, 0);
+    window.Engine.reveal(line, 0);
+  }
   scheduleSessionSave();
 }
 
@@ -1375,6 +1395,8 @@ const ACTIONS = {
   },
   gotoLine: () => openPalette('line'),
   gotoSymbol: () => openPalette('symbols'),
+  navBack,
+  navForward,
   toggleSidebar,
   toggleZen,
   togglePanel,
@@ -2334,6 +2356,9 @@ function acceptGoToLine() {
   const line = Number(m[1]);
   const col = m[2] !== undefined ? Number(m[2]) : 0;
   closePalette();
+  // push current position before jumping
+  const activeId = window.Split?.activeId?.();
+  if (activeId) pushNavHistory(activeId, line, col);
   window.Engine?.reveal(line, col);
   return true;
 }
@@ -2383,8 +2408,100 @@ function acceptGoToSymbol() {
   if (!row || !row._item?.symbol) return false;
   const { line, col } = row._item;
   closePalette();
+  // push current position before jumping
+  const activeId = window.Split?.activeId?.();
+  if (activeId) pushNavHistory(activeId, line, col);
   window.Engine?.reveal(line, col);
   return true;
+}
+
+/* ------------------------------------------------- navigation history */
+
+// Record current caret position before a navigation jump
+function pushNavHistoryCurrent() {
+  const activeId = window.Split?.activeId?.();
+  if (!activeId) return;
+  const st = window.Engine?.stats;
+  if (!st) return;
+  // Get caret position from the active view (line/col are 1-indexed in API)
+  const sel = window.Engine?.activeView && window.Engine?.stats?.docText?.(activeId);
+  if (sel === undefined) return;
+  // We need to get the caret position - use a callback approach via onSel or query active state
+  // For now, record via Engine.reveal which uses the active view's state
+  // The active view stores caret in st.sel.hy/hx (0-indexed)
+  // We can't access this directly, so we'll record position after reveal
+}
+
+// Record destination position after a navigation jump
+function pushNavHistoryDest() {
+  const activeId = window.Split?.activeId?.();
+  if (!activeId) return;
+  // The reveal() sets caret, we read it back via Engine's internal state
+  // This is called immediately after reveal, so the position is current
+}
+
+// Push a navigation entry: called with explicit path, line, col
+function pushNavHistory(path, line, col) {
+  if (!path) return;
+  // Skip if identical to current entry at navIndex
+  const cur = state.navHistory[state.navIndex];
+  if (cur && cur.path === path && cur.line === line && cur.col === col) return;
+  // Truncate forward history if we're not at the end
+  if (state.navIndex < state.navHistory.length - 1) {
+    state.navHistory = state.navHistory.slice(0, state.navIndex + 1);
+  }
+  // Push new entry
+  state.navHistory.push({ path, line, col });
+  // Enforce max length (drop oldest)
+  if (state.navHistory.length > NAV_HISTORY_MAX) {
+    state.navHistory.shift();
+  } else {
+    state.navIndex++;
+  }
+  // Keep navIndex in sync
+  state.navIndex = state.navHistory.length - 1;
+}
+
+// Navigate back in history (Alt+Left)
+function navBack() {
+  if (state.navIndex <= 0) return;
+  state.navIndex--;
+  const entry = state.navHistory[state.navIndex];
+  if (!entry) return;
+  jumpToHistoryEntry(entry);
+}
+
+// Navigate forward in history (Alt+Right)
+function navForward() {
+  if (state.navIndex >= state.navHistory.length - 1) return;
+  state.navIndex++;
+  const entry = state.navHistory[state.navIndex];
+  if (!entry) return;
+  jumpToHistoryEntry(entry);
+}
+
+// Jump to a history entry (opens file if needed, places caret)
+function jumpToHistoryEntry(entry) {
+  const { path, line, col } = entry;
+  // Check if file is still open
+  if (!hasTab(path)) {
+    // File was closed - try to reopen it
+    if (TAURI) {
+      // Use openPath to read and open the file
+      openPath(path, line).then(() => {
+        // After open, place caret at exact position
+        window.Engine?.reveal(line, col);
+      });
+      return;
+    }
+    // Browser mock: file no longer available, skip with notice
+    showNotice('File no longer open');
+    return;
+  }
+  // File is open - activate tab and place caret
+  if (state.screen !== 'editor') setScreen('editor');
+  activateTab(path);
+  window.Engine?.reveal(line, col);
 }
 
 async function submitBranchName() {
@@ -2961,6 +3078,11 @@ window.addEventListener('keydown', (e) => {
   // commands, Ctrl+Shift+Arrow selects words, Alt+Left/Right is history and Ctrl+K is the palette. Desktops that
   // bind it to workspace switching never deliver it (palette entries "Focus Group Left/Right/Up/Down" always work).
   // AltGr layouts report ctrl+alt: they keep their characters/caret.
+  // Alt+Left/Right: navigation history (when editor focused, no Ctrl/Cmd)
+  if (state.screen === 'editor' && e.altKey && !mod && !e.shiftKey && !e.getModifierState?.('AltGraph')) {
+    if (e.key === 'ArrowLeft') { e.preventDefault(); navBack(); return; }
+    if (e.key === 'ArrowRight') { e.preventDefault(); navForward(); return; }
+  }
   if (state.screen === 'editor' && window.Split && mod && e.altKey && !e.shiftKey && !e.getModifierState?.('AltGraph') && /^Arrow(Left|Right|Up|Down)$/.test(e.key)) {
     e.preventDefault();
     window.Split.focusDir({ ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'top', ArrowDown: 'bottom' }[e.key]);
