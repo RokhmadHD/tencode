@@ -64,6 +64,7 @@
     verify(id) { const b = buffers.get(id ?? activeView?.buf?.id); return !!b && Doc.verify(b, true); },
     docLines(id) { const b = buffers.get(id ?? activeView?.buf?.id); return b ? b.lines.length : 0; },
     docText(id) { const b = buffers.get(id ?? activeView?.buf?.id); return b ? b.lines.slice() : []; },
+    docLang(id) { const b = buffers.get(id ?? activeView?.buf?.id); return b?.lang || 'plain'; },
     seq(id) { const b = buffers.get(id ?? activeView?.buf?.id); return b ? b.doc.seq : 0; },
   };
 

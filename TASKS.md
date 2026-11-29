@@ -301,3 +301,6 @@ Bukan dalam 13–20 (kandidat pasca-rilis): LSP (diagnostic/hover/go-def), debug
 - [x] **16.1 Stage 1 — Go to Line (Ctrl+G)** — `web/app.js`: palette mode `line` (placeholder "Go to line…"), parsing "123" atau "123:45" (1-based), Ctrl+G shortcut, `Engine.reveal(line, col)` untuk lompat. Semua tool tests hijau (splittest: 39, synctest: 5, termtest: 8, shortcutstest: 38 KB keys, symboltest: 19). `node --check web/app.js web/engine.js` lulus.
   - Icon `i-hash` ditambahkan ke `web/index.html`.
   - Palette command "Go to Line…" dengan shortcut `Ctrl+G` / `⌘ G`.
+
+- [x] **16.2 Stage 2 — Go to Symbol (Ctrl+Shift+O)** — `web/app.js`: palette mode `symbols` (placeholder "Go to symbol…"), `renderSymbolPicker` untuk populasi dan fuzzy filter, `acceptGoToSymbol` untuk lompat, `Engine.stats.docLang` untuk bahasa buffer. `KB.gotoSymbol` ditambahkan ke tabel shortcut. Semua tool tests hijau (splittest: 39, synctest: 5, termtest: 8, shortcutstest: 39 KB keys, symboltest: 19). Playwright test 12 cek lulus.
+  - Hasil: `.agents/tasks/symbol-nav-s2/verification.md`

@@ -2340,14 +2340,15 @@ function acceptGoToLine() {
 
 // Go to Symbol picker: fuzzy filter symbols from active buffer
 function renderSymbolPicker(q) {
-  const buf = window.Split?.activeId() ? window.Engine?.stats?.docText(window.Split.activeId()) : null;
-  const lang = window.Split?.activeId() ? window.Engine?.detectLang?.(window.Split.activeId()) : null;
+  const activeId = window.Split?.activeId?.();
+  const buf = activeId ? window.Engine?.stats?.docText?.(activeId) : null;
+  const lang = activeId ? window.Engine?.stats?.docLang?.(activeId) : 'plain';
   if (!buf) {
     palResults.appendChild(el('<div class="pal-empty">No file open</div>'));
     palIndex = 0;
     return;
   }
-  const syms = window.Lang?.symbols?.(buf.join('\n'), lang || 'plain') || [];
+  const syms = window.Lang?.symbols?.(buf.join('\n'), lang) || [];
   if (!syms.length) {
     palResults.appendChild(el('<div class="pal-empty">No symbols found</div>'));
     palIndex = 0;
