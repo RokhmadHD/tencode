@@ -65,7 +65,7 @@ const KB = {
     new: 'Ctrl N', open: 'Ctrl O', save: 'Ctrl S', close: 'Ctrl W',
     comment: 'Ctrl /', dupDown: 'Shift Alt ↓', dupUp: 'Shift Alt ↑', moveUp: 'Alt ↑', moveDown: 'Alt ↓',
     delLine: 'Ctrl ⇧ K', lineBelow: 'Ctrl Enter', lineAbove: 'Ctrl ⇧ Enter', selLine: 'Ctrl L',
-    find: 'Ctrl F', replace: 'Ctrl H', gotoLine: 'Ctrl G',
+    find: 'Ctrl F', replace: 'Ctrl H', gotoLine: 'Ctrl G', gotoSymbol: 'Ctrl ⇧ O',
     zoomIn: 'Ctrl +', zoomOut: 'Ctrl -', zoomReset: 'Ctrl 0',
     newTerm: 'Ctrl ⇧ `',
     splitRight: 'Ctrl \\', moveTab: 'Ctrl ⇧ \\', focusNext: 'F6', focusPrev: 'Shift F6',
@@ -79,7 +79,7 @@ const KB = {
     new: '⌘ N', open: '⌘ O', save: '⌘ S', close: '⌘ W',
     comment: '⌘ /', dupDown: '⇧⌥ ↓', dupUp: '⇧⌥ ↑', moveUp: '⌥ ↑', moveDown: '⌥ ↓',
     delLine: '⌘⇧ K', lineBelow: '⌘ Enter', lineAbove: '⌘⇧ Enter', selLine: '⌘ L',
-    find: '⌘ F', replace: '⌘ H', gotoLine: '⌘ G',
+    find: '⌘ F', replace: '⌘ H', gotoLine: '⌘ G', gotoSymbol: '⌘⇧ O',
     zoomIn: '⌘ +', zoomOut: '⌘ -', zoomReset: '⌘ 0',
     newTerm: '⌃ ⇧ `',
     splitRight: '⌘ \\', moveTab: '⌘⇧ \\', focusNext: 'F6', focusPrev: '⇧ F6',
@@ -105,7 +105,7 @@ const SHORTCUT_GROUPS = [
     ['dupUp', 'Duplicate line up'], ['dupDown', 'Duplicate line down'],
     ['moveUp', 'Move line up'], ['moveDown', 'Move line down'],
     ['delLine', 'Delete line'], ['lineBelow', 'Insert line below'], ['lineAbove', 'Insert line above'],
-    ['selLine', 'Select line'], ['gotoLine', 'Go to line'], ['suggest', 'Trigger suggestions'],
+    ['selLine', 'Select line'], ['gotoLine', 'Go to line'], ['gotoSymbol', 'Go to symbol'], ['suggest', 'Trigger suggestions'],
   ]],
   ['View', [
     ['zoomIn', 'Zoom in'], ['zoomOut', 'Zoom out'], ['zoomReset', 'Reset zoom'],
@@ -1096,6 +1096,7 @@ const COMMANDS = [
   { g: 'Edit', icon: 'i-file', t: 'Editor: Toggle Snippets in Suggestions', d: 'Show or hide code templates in the suggestion list', act: 'toggleAcSnip' },
   { g: 'Edit', icon: 'i-file', t: 'Select Line', d: 'Select the current line; repeat to extend', k: 'selLine', act: 'selectLine' },
   { g: 'Edit', icon: 'i-hash', t: 'Go to Line…', d: 'Jump to a specific line number', k: 'gotoLine', act: 'gotoLine' },
+  { g: 'Edit', icon: 'i-hash', t: 'Go to Symbol…', d: 'Jump to a symbol in the active file', k: 'gotoSymbol', act: 'gotoSymbol' },
   { g: 'Editor Groups', icon: 'i-file', t: 'Split Editor Right', d: 'Open the active file in a new group on the right', k: 'splitRight', act: 'splitRight' },
   { g: 'Editor Groups', icon: 'i-file', t: 'Split Editor Down', d: 'Open the active file in a new group below', act: 'splitDown' },
   { g: 'Editor Groups', icon: 'i-x', t: 'Close Editor Group', d: 'Merge the tabs into the neighbouring group', act: 'closeGroup' },
@@ -1249,6 +1250,10 @@ function renderPalette() {
     renderLinePicker(q);
     return;
   }
+  if (state.overlay === 'symbols') {
+    renderSymbolPicker(q);
+    return;
+  }
   if (state.overlay === 'commands') {
     let list;
     if (!q) {
@@ -1369,6 +1374,7 @@ const ACTIONS = {
     }
   },
   gotoLine: () => openPalette('line'),
+  gotoSymbol: () => openPalette('symbols'),
   toggleSidebar,
   toggleZen,
   togglePanel,
@@ -1467,6 +1473,7 @@ const PAL_MODES = {
   branches: ['Select a branch to checkout…', 'Branch', '#i-git-branch'],
   'branch-name': ['New branch name (Enter to create)…', 'New Branch', '#i-git-branch'],
   line: ['Go to line…', 'Line', '#i-hash'],
+  symbols: ['Go to symbol…', 'Symbol', '#i-hash'],
 };
 function paintPalMode(mode) {
   const [ph, label, icon] = PAL_MODES[mode] || PAL_MODES.commands;
@@ -2330,6 +2337,55 @@ function acceptGoToLine() {
   window.Engine?.reveal(line, col);
   return true;
 }
+
+// Go to Symbol picker: fuzzy filter symbols from active buffer
+function renderSymbolPicker(q) {
+  const buf = window.Split?.activeId() ? window.Engine?.stats?.docText(window.Split.activeId()) : null;
+  const lang = window.Split?.activeId() ? window.Engine?.detectLang?.(window.Split.activeId()) : null;
+  if (!buf) {
+    palResults.appendChild(el('<div class="pal-empty">No file open</div>'));
+    palIndex = 0;
+    return;
+  }
+  const syms = window.Lang?.symbols?.(buf.join('\n'), lang || 'plain') || [];
+  if (!syms.length) {
+    palResults.appendChild(el('<div class="pal-empty">No symbols found</div>'));
+    palIndex = 0;
+    return;
+  }
+  let list = syms;
+  if (q) {
+    list = syms
+      .map((s) => { const m = fuzzy(q, s.name); return m && { ...s, m, hlName: hl(s.name, m.idxs) }; })
+      .filter(Boolean)
+      .sort((a, b) => b.m.score - a.m.score);
+    if (!list.length) {
+      palResults.appendChild(el('<div class="pal-empty">No symbols found</div>'));
+      palIndex = 0;
+      return;
+    }
+  }
+  list.forEach((s) => {
+    const hlName = s.hlName || esc(s.name);
+    const kindIcon = s.kind === 'function' ? 'fn' : s.kind === 'method' ? 'fn' : s.kind === 'class' ? 'class' : s.kind === 'struct' ? 'struct' : s.kind === 'enum' ? 'enum' : s.kind === 'constant' ? 'const' : s.kind === 'variable' ? 'var' : s.kind === 'heading' ? 'h' : 'sym';
+    const row = el(`<div class="pal-row" role="option"><svg class="icon pr-icon"><use href="#i-hash"/></svg><span class="pr-title">${hlName}</span><span class="pr-desc">${kindIcon} (line ${s.line + 1})</span></div>`);
+    row._item = { symbol: true, line: s.line + 1, col: s.col + 1 };
+    palResults.appendChild(row);
+    palItems.push(row);
+  });
+  palIndex = 0;
+  paintPal();
+}
+
+function acceptGoToSymbol() {
+  const row = palItems[palIndex];
+  if (!row || !row._item?.symbol) return false;
+  const { line, col } = row._item;
+  closePalette();
+  window.Engine?.reveal(line, col);
+  return true;
+}
+
 async function submitBranchName() {
   const name = palInput.value.trim();
   const fail = (m) => {
@@ -2876,6 +2932,7 @@ window.addEventListener('keydown', (e) => {
       e.preventDefault();
       if (state.overlay === 'branch-name') submitBranchNameOnce();
       else if (state.overlay === 'line') acceptGoToLine();
+      else if (state.overlay === 'symbols') acceptGoToSymbol();
       else runPal(palIndex);
       return;
     }
@@ -2889,6 +2946,7 @@ window.addEventListener('keydown', (e) => {
   if (mod && !e.shiftKey && key === 'k') { e.preventDefault(); openPalette('commands'); return; }
   if (mod && !e.shiftKey && key === 'p') { e.preventDefault(); openPalette('files'); return; }
   if (mod && !e.shiftKey && key === 'g') { e.preventDefault(); openPalette('line'); return; }
+  if (mod && e.shiftKey && key === 'o') { e.preventDefault(); openPalette('symbols'); return; }
   if (mod && key === 'b') { e.preventDefault(); toggleSidebar(); return; }
   if (mod && e.shiftKey && key === 'z') { e.preventDefault(); toggleZen(); return; }
   if (mod && !e.altKey && (e.code === 'Backquote' || e.key === '`' || e.key === '~')) {
