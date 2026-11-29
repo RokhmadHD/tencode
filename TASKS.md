@@ -277,8 +277,11 @@ Urutan menurut nilai/riskio: yang menyentuh engine ditaruh lebih awal supaya reg
   - Manual steps: `.agents/tasks/file-watcher/verification.md`
 - Catatan: `suppressWatch` diekspos via `window.suppressWatch` untuk engine.js; `Engine.open(path, name, lang, text)` signature benar; close order = `Engine.closeUnder` lalu `Split.closeUnder`.
 - **Fase 15 — Multi-kursor.** Array seleksi per view (buffer tetap satu `Doc`): Alt+Click tambah kursor, Ctrl+D kemunculan berikut, Ctrl+Shift+L semua kemunculan di seleksi, column selection (Shift+Alt+drag), Esc kembali satu kursor; satu langkah undo per aksi; batas kursor (mis. 200) dan guard file besar. Kerja engine terbesar sejak Fase 9 — spec harus inventaris semua jalur seleksi tunggal yang kini per-array (find, autocomplete popup anchor, bracket matching, line cmds).
-  - **Status:** Design spec written (`.kiro/specs/multi-cursor/design.md`, `tasks.md`). 3 HIGH + 6 MEDIUM findings from design review addressed.
-  - **Ready for implementation.**
+  - **Status:** Implementation in progress (FEAT-001 to FEAT-004).
+  - FEAT-001: completed (data model, collapse, snapshot, undo/redo)
+  - FEAT-002: completed (selection rendering, status bar, paintCur, paintCaret)
+  - FEAT-003: completed (Ctrl+D, Ctrl+Shift+L, findNextOccurrence, findAllOccurrences)
+  - FEAT-004: in progress (column selection, autocomplete/find integration, line commands)
 - **Fase 16 — Navigasi simbol.** Outline per file dari parser regex per bahasa (tanpa tree-sitter): panel outline + Ctrl+Shift+O go-to-symbol (file aktif), Ctrl+G go-to-line, riwayat navigasi Alt+←/→ (posisi caret dianjurkan sebelum lompat) dan Ctrl+Tab MRU antar tab.
 - **Fase 17 — Format & pengaturan.** Format Document memanggil formatter eksternal per bahasa (rustfmt, prettier, black, gofmt, clang-format) dengan deteksi binary di PATH dan hanya seluruh file (tanpa format-seleksi); dukungan `.editorconfig` (indent style/size, final newline, trim trailing); `settings.json` per root (font size, tab size, wrap, tema, opsi autocomplete) menggantikan localStorage terpencar; line ending LF/CRLF per buffer + indikator status bar + konversi.
 - **Fase 18 — Preview.** Markdown preview live di grup sebelah (renderer markdown murni di-vendor, tanpa npm; highlight pakai `Lang.lex`, link diblokir tanpa jaringan), sinkron scroll kasar; preview gambar (PNG/JPG/SVG/GIF/WebP < 8 MiB) dan biner kecil sebagai tab read-only.
@@ -293,3 +296,7 @@ Bukan dalam 13–20 (kandidat pasca-rilis): LSP (diagnostic/hover/go-def), debug
 
 - [x] **16.0 Stage 0 — Symbol extraction core** — `web/lang.js`: fungsi `Lang.symbols(text, langId)` dan parser regex untuk Rust, JS/TS, Python, Go, Markdown. `tools/symboltest.js` 19 cek lulus. Semua tool tests hijau (langtest: 42, completetest: 192, splittest: 39, synctest: 5, rendertest: 926381).
   - Hasil: `.agents/tasks/symbol-nav/verification.md`
+
+- [x] **16.1 Stage 1 — Go to Line (Ctrl+G)** — `web/app.js`: palette mode `line` (placeholder "Go to line…"), parsing "123" atau "123:45" (1-based), Ctrl+G shortcut, `Engine.reveal(line, col)` untuk lompat. Semua tool tests hijau (splittest: 39, synctest: 5, termtest: 8, shortcutstest: 38 KB keys, symboltest: 19). `node --check web/app.js web/engine.js` lulus.
+  - Icon `i-hash` ditambahkan ke `web/index.html`.
+  - Palette command "Go to Line…" dengan shortcut `Ctrl+G` / `⌘ G`.

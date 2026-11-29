@@ -105,7 +105,7 @@ const SHORTCUT_GROUPS = [
     ['dupUp', 'Duplicate line up'], ['dupDown', 'Duplicate line down'],
     ['moveUp', 'Move line up'], ['moveDown', 'Move line down'],
     ['delLine', 'Delete line'], ['lineBelow', 'Insert line below'], ['lineAbove', 'Insert line above'],
-    ['selLine', 'Select line'],
+    ['selLine', 'Select line'], ['gotoLine', 'Go to line'], ['suggest', 'Trigger suggestions'],
   ]],
   ['View', [
     ['zoomIn', 'Zoom in'], ['zoomOut', 'Zoom out'], ['zoomReset', 'Reset zoom'],
@@ -2296,7 +2296,7 @@ function renderBranchPicker(q) {
   paintPal();
 }
 
-// Go to Line picker: parse "123" or "123:45" (1-based line and column)
+// Go to Line picker: parse "123" or "123:45" (1-based line, 0-based col)
 function renderLinePicker(q) {
   if (!q) {
     palResults.appendChild(el('<div class="pal-empty">Enter a line number (e.g. 42 or 42:10)</div>'));
@@ -2310,7 +2310,7 @@ function renderLinePicker(q) {
     return;
   }
   const line = Number(m[1]);
-  const col = m[2] !== undefined ? Number(m[2]) : 1;
+  const col = m[2] !== undefined ? Number(m[2]) : 0;
   const row = el('<div class="pal-row" role="option"><svg class="icon pr-icon"><use href="#i-hash"/></svg><span class="pr-title">Go to line ' + line + (m[2] ? ', column ' + col : '') + '</span></div>');
   row._item = { gotoLine: true, line, col };
   palResults.appendChild(row);
@@ -2325,7 +2325,7 @@ function acceptGoToLine() {
   const m = /^(\d+)(?::(\d+))?$/.exec(q);
   if (!m) return false;
   const line = Number(m[1]);
-  const col = m[2] !== undefined ? Number(m[2]) : 1;
+  const col = m[2] !== undefined ? Number(m[2]) : 0;
   closePalette();
   window.Engine?.reveal(line, col);
   return true;

@@ -58,7 +58,7 @@ Rules: no Rust changes, no commit, no new dependency, absolute paths in commands
 
 ## Stage 1: Go to Line (Ctrl+G)
 
-- [ ] **1.1 Add `line` palette mode in `web/app.js`.** Add to `PAL_MODES`:
+- [x] **1.1 Add `line` palette mode in `web/app.js`.** Add to `PAL_MODES`:
   ```javascript
   line: {
     placeholder: 'Go to line...',
@@ -68,13 +68,13 @@ Rules: no Rust changes, no commit, no new dependency, absolute paths in commands
   ```
   - Verification: Ctrl+G opens palette with "Go to line..." placeholder.
 
-- [ ] **1.2 Implement line number parsing.** Parse input:
+- [x] **1.2 Implement line number parsing.** Parse input:
   - `123` → line 123, col 0
   - `123:45` → line 123, col 45
   - Invalid → show noMatch message
   - Verification: Valid input accepts; invalid shows error.
 
-- [ ] **1.3 Implement jump to line.** On accept:
+- [x] **1.3 Implement jump to line.** On accept:
   - Get buffer from active view
   - Clamp line to valid range
   - Move caret to line (and col if specified)
@@ -82,7 +82,7 @@ Rules: no Rust changes, no commit, no new dependency, absolute paths in commands
   - Close palette
   - Verification: Jump works; caret at correct position.
 
-- [ ] **1.4 Add Ctrl+G shortcut.** In keydown handler:
+- [x] **1.4 Add Ctrl+G shortcut.** In keydown handler:
   ```javascript
   if (mod && k === 'g' && !e.shiftKey) {
     openPalette('line');
@@ -92,7 +92,7 @@ Rules: no Rust changes, no commit, no new dependency, absolute paths in commands
   ```
   - Verification: Ctrl+G opens palette in line mode.
 
-- [ ] **1.5 Check:** Ctrl+G → type line → Enter → jump works; invalid input shows error.
+- [x] **1.5 Check:** Ctrl+G → type line → Enter → jump works; invalid input shows error.
 
 ## Stage 2: Go to Symbol (Ctrl+Shift+O)
 
