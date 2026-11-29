@@ -56,6 +56,7 @@ const state = {
   selPath: null,        // file tree selection (Tauri): absolute path or null
   navHistory: [],       // [{path, line, col}] navigation history stack
   navIndex: -1,         // current position in navHistory
+  tabMRU: [],           // paths in MRU (most recently used) order
 };
 
 const html = document.documentElement;
@@ -76,6 +77,7 @@ const KB = {
     focusDir: 'Ctrl Alt ←↑↓→',
     navBack: 'Alt ←', navForward: 'Alt →',
     suggest: 'Ctrl Space',
+    prevTab: 'Ctrl Tab', nextTab: 'Ctrl ⇧ Tab',
   },
   mac: {
     palette: '⌘ K', paletteSP: '⌘⇧ P', files: '⌘ P', sidebar: '⌘ B',
@@ -91,6 +93,7 @@ const KB = {
     focusDir: '⌘⌥ ←↑↓→',
     navBack: '⌥ ←', navForward: '⌥ →',
     suggest: '⌃ Space',
+    prevTab: '⌃ Tab', nextTab: '⌃⇧ Tab',
   },
 };
 
@@ -117,6 +120,7 @@ const SHORTCUT_GROUPS = [
   ]],
   ['Navigation', [
     ['navBack', 'Go back'], ['navForward', 'Go forward'],
+    ['prevTab', 'Switch to previous tab'], ['nextTab', 'Switch to next tab'],
   ]],
   ['Editor groups', [
     ['splitRight', 'Split editor right'], ['moveTab', 'Move tab to next group'],
@@ -281,6 +285,7 @@ function closeTab(gid, id) {
   if (!TAURI && S.totalTabs() <= 1) return;   // browser mock keeps one tab alive
   if (S.holders(id) === 1 && window.Engine?.isDirty(id) && !window.confirm(`Discard changes to ${S.tabName(id)}?`)) return;
   S.closeTab(gid, id);
+  removeFromTabMRU(id);
   if (TAURI && S.totalTabs() === 0) setScreen('welcome');   // Tauri may run out of tabs; browser never does
 }
 // register a tab in the active group without switching to it
@@ -302,6 +307,7 @@ function newUntitled() {
 // untitled → saved: Engine.setPath re-keyed the buffer, every group's tab follows
 function rekeyTab(id, path) {
   if (!window.Engine?.setPath(id, path)) return;
+  rekeyTabMRU(id, path);
   window.Split?.rekey(id, path);
   restoreTreeMarks();
   scheduleSessionSave();
@@ -1119,6 +1125,8 @@ const COMMANDS = [
   { g: 'Edit', icon: 'i-hash', t: 'Go to Symbol…', d: 'Jump to a symbol in the active file', k: 'gotoSymbol', act: 'gotoSymbol' },
   { g: 'Navigation', icon: 'i-chevron', t: 'Go Back', d: 'Return to the previous cursor position', k: 'navBack', act: 'navBack' },
   { g: 'Navigation', icon: 'i-chevron', t: 'Go Forward', d: 'Move to the next cursor position', k: 'navForward', act: 'navForward' },
+  { g: 'Navigation', icon: 'i-chevron', t: 'Switch to Previous Tab', d: 'Activate the previously open tab (MRU)', k: 'prevTab', act: 'prevTab' },
+  { g: 'Navigation', icon: 'i-chevron', t: 'Switch to Next Tab', d: 'Cycle through tabs in MRU order', k: 'nextTab', act: 'nextTab' },
   { g: 'Editor Groups', icon: 'i-file', t: 'Split Editor Right', d: 'Open the active file in a new group on the right', k: 'splitRight', act: 'splitRight' },
   { g: 'Editor Groups', icon: 'i-file', t: 'Split Editor Down', d: 'Open the active file in a new group below', act: 'splitDown' },
   { g: 'Editor Groups', icon: 'i-x', t: 'Close Editor Group', d: 'Merge the tabs into the neighbouring group', act: 'closeGroup' },
@@ -1399,6 +1407,8 @@ const ACTIONS = {
   gotoSymbol: () => openPalette('symbols'),
   navBack,
   navForward,
+  prevTab: switchToPrevTab,
+  nextTab: switchToNextTab,
   toggleSidebar,
   toggleZen,
   togglePanel,
@@ -2506,6 +2516,57 @@ function jumpToHistoryEntry(entry) {
   window.Engine?.reveal(line, col);
 }
 
+/* ------------------------------------------------------- tab MRU */
+
+// Update MRU when a tab is activated
+function updateTabMRU(path) {
+  if (!path) return;
+  // Remove if already present
+  const idx = state.tabMRU.indexOf(path);
+  if (idx >= 0) state.tabMRU.splice(idx, 1);
+  // Push to front
+  state.tabMRU.unshift(path);
+}
+
+// Remove path from MRU (tab closed)
+function removeFromTabMRU(path) {
+  const idx = state.tabMRU.indexOf(path);
+  if (idx >= 0) state.tabMRU.splice(idx, 1);
+}
+
+// Rekey path in MRU (rename)
+function rekeyTabMRU(oldPath, newPath) {
+  const idx = state.tabMRU.indexOf(oldPath);
+  if (idx >= 0) state.tabMRU[idx] = newPath;
+}
+
+// Get valid MRU tabs (skip paths no longer open)
+function validMRUTabs() {
+  const openTabs = window.Split?.tabIds?.() ?? [];
+  const openSet = new Set(openTabs);
+  return state.tabMRU.filter((p) => openSet.has(p));
+}
+
+// Switch to previous tab in MRU order (Ctrl+Tab)
+function switchToPrevTab() {
+  const mru = validMRUTabs();
+  if (mru.length < 2) return;
+  // MRU[0] is current, MRU[1] is previous
+  const prev = mru[1];
+  if (state.screen !== 'editor') setScreen('editor');
+  activateTab(prev);
+}
+
+// Switch to next tab in MRU order (Ctrl+Shift+Tab)
+function switchToNextTab() {
+  const mru = validMRUTabs();
+  if (mru.length < 2) return;
+  // MRU[0] is current, last is oldest
+  const next = mru[mru.length - 1];
+  if (state.screen !== 'editor') setScreen('editor');
+  activateTab(next);
+}
+
 async function submitBranchName() {
   const name = palInput.value.trim();
   const fail = (m) => {
@@ -3408,6 +3469,7 @@ window.Split?.init({
   crumbsFor, iconFor, onNotice: showNotice, onCloseRequest: closeTab, onLayout: scheduleSessionSave,
   onChange: () => {
     state.activeTab = window.Split.activeId();
+    updateTabMRU(state.activeTab);
     if (diffState && diffState.tab !== state.activeTab) closeDiff();   // another tab was activated
     apply();
     restoreTreeMarks();
