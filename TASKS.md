@@ -277,11 +277,12 @@ Urutan menurut nilai/riskio: yang menyentuh engine ditaruh lebih awal supaya reg
   - Manual steps: `.agents/tasks/file-watcher/verification.md`
 - Catatan: `suppressWatch` diekspos via `window.suppressWatch` untuk engine.js; `Engine.open(path, name, lang, text)` signature benar; close order = `Engine.closeUnder` lalu `Split.closeUnder`.
 - **Fase 15 — Multi-kursor.** Array seleksi per view (buffer tetap satu `Doc`): Alt+Click tambah kursor, Ctrl+D kemunculan berikut, Ctrl+Shift+L semua kemunculan di seleksi, column selection (Shift+Alt+drag), Esc kembali satu kursor; satu langkah undo per aksi; batas kursor (mis. 200) dan guard file besar. Kerja engine terbesar sejak Fase 9 — spec harus inventaris semua jalur seleksi tunggal yang kini per-array (find, autocomplete popup anchor, bracket matching, line cmds).
-  - **Status:** Implementation in progress (FEAT-001 to FEAT-004).
+  - **Status:** Completed. All 4 FEATs verified.
   - FEAT-001: completed (data model, collapse, snapshot, undo/redo)
   - FEAT-002: completed (selection rendering, status bar, paintCur, paintCaret)
   - FEAT-003: completed (Ctrl+D, Ctrl+Shift+L, findNextOccurrence, findAllOccurrences)
-  - FEAT-004: in progress (column selection, autocomplete/find integration, line commands)
+  - FEAT-004: completed (column selection, autocomplete/find integration, line commands)
+  - Verification: multicursortest.js 41 groups, all tool tests pass (synctest, completetest, termtest, shortcutstest, splittest, langtest, rendertest).
 - **Fase 16 — Navigasi simbol.** Outline per file dari parser regex per bahasa (tanpa tree-sitter): panel outline + Ctrl+Shift+O go-to-symbol (file aktif), Ctrl+G go-to-line, riwayat navigasi Alt+←/→ (posisi caret dianjurkan sebelum lompat) dan Ctrl+Tab MRU antar tab.
 - **Fase 17 — Format & pengaturan.** Format Document memanggil formatter eksternal per bahasa (rustfmt, prettier, black, gofmt, clang-format) dengan deteksi binary di PATH dan hanya seluruh file (tanpa format-seleksi); dukungan `.editorconfig` (indent style/size, final newline, trim trailing); `settings.json` per root (font size, tab size, wrap, tema, opsi autocomplete) menggantikan localStorage terpencar; line ending LF/CRLF per buffer + indikator status bar + konversi.
 - **Fase 18 — Preview.** Markdown preview live di grup sebelah (renderer markdown murni di-vendor, tanpa npm; highlight pakai `Lang.lex`, link diblokir tanpa jaringan), sinkron scroll kasar; preview gambar (PNG/JPG/SVG/GIF/WebP < 8 MiB) dan biner kecil sebagai tab read-only.
