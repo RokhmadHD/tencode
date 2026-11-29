@@ -1117,6 +1117,8 @@ const COMMANDS = [
   { g: 'Edit', icon: 'i-file', t: 'Select Line', d: 'Select the current line; repeat to extend', k: 'selLine', act: 'selectLine' },
   { g: 'Edit', icon: 'i-hash', t: 'Go to Line…', d: 'Jump to a specific line number', k: 'gotoLine', act: 'gotoLine' },
   { g: 'Edit', icon: 'i-hash', t: 'Go to Symbol…', d: 'Jump to a symbol in the active file', k: 'gotoSymbol', act: 'gotoSymbol' },
+  { g: 'Navigation', icon: 'i-chevron', t: 'Go Back', d: 'Return to the previous cursor position', k: 'navBack', act: 'navBack' },
+  { g: 'Navigation', icon: 'i-chevron', t: 'Go Forward', d: 'Move to the next cursor position', k: 'navForward', act: 'navForward' },
   { g: 'Editor Groups', icon: 'i-file', t: 'Split Editor Right', d: 'Open the active file in a new group on the right', k: 'splitRight', act: 'splitRight' },
   { g: 'Editor Groups', icon: 'i-file', t: 'Split Editor Down', d: 'Open the active file in a new group below', act: 'splitDown' },
   { g: 'Editor Groups', icon: 'i-x', t: 'Close Editor Group', d: 'Merge the tabs into the neighbouring group', act: 'closeGroup' },

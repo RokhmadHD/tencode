@@ -96,7 +96,7 @@ Rules: no Rust changes, no commit, no new dependency, absolute paths in commands
 
 ## Stage 2: Go to Symbol (Ctrl+Shift+O)
 
-- [ ] **2.1 Add `symbols` palette mode in `web/app.js`.** Add to `PAL_MODES`:
+- [x] **2.1 Add `symbols` palette mode in `web/app.js`.** Add to `PAL_MODES`:
   ```javascript
   symbols: {
     placeholder: 'Go to symbol...',
@@ -106,26 +106,26 @@ Rules: no Rust changes, no commit, no new dependency, absolute paths in commands
   ```
   - Verification: Ctrl+Shift+O opens palette with "Go to symbol..." placeholder.
 
-- [ ] **2.2 Implement symbol list population.** On palette open:
+- [x] **2.2 Implement symbol list population.** On palette open:
   - Get active buffer
   - Call `Lang.symbols(buf.lines.join('\n'), buf.lang)`
   - Store in `state.symbolList`
   - Render items: `kind name (line N)`
   - Verification: Symbols appear in palette.
 
-- [ ] **2.3 Implement symbol filtering.** Fuzzy match name:
+- [x] **2.3 Implement symbol filtering.** Fuzzy match name:
   - Query `foo` matches `foo`, `foobar`, `barfoo`
   - Query `@fn` filters to kind 'function' only
   - Verification: Filter works.
 
-- [ ] **2.4 Implement jump to symbol.** On accept:
+- [x] **2.4 Implement jump to symbol.** On accept:
   - Get symbol from selected item
   - Move caret to symbol line
   - Reveal in view
   - Close palette
   - Verification: Jump works.
 
-- [ ] **2.5 Add Ctrl+Shift+O shortcut.** In keydown handler:
+- [x] **2.5 Add Ctrl+Shift+O shortcut.** In keydown handler:
   ```javascript
   if (mod && e.shiftKey && k === 'o') {
     openPalette('symbols');
@@ -135,11 +135,11 @@ Rules: no Rust changes, no commit, no new dependency, absolute paths in commands
   ```
   - Verification: Ctrl+Shift+O opens palette in symbols mode.
 
-- [ ] **2.6 Check:** Ctrl+Shift+O → type query → Enter → jump to symbol.
+- [x] **2.6 Check:** Ctrl+Shift+O → type query → Enter → jump to symbol.
 
 ## Stage 3: Navigation history (Alt+←/→)
 
-- [ ] **3.1 Add navigation history state in `web/app.js`.** Add:
+- [x] **3.1 Add navigation history state in `web/app.js`.** Add:
   ```javascript
   state.navHistory = [];
   state.navIndex = -1;
@@ -147,14 +147,14 @@ Rules: no Rust changes, no commit, no new dependency, absolute paths in commands
   ```
   - Verification: State exists.
 
-- [ ] **3.2 Implement `pushNavHistory(viewId, line, col, path)`.** 
+- [x] **3.2 Implement `pushNavHistory(viewId, line, col, path)`.** 
   - If same as current top, skip
   - If navIndex < length - 1, truncate forward history
   - Push entry
   - Enforce max length
   - Verification: Push works; history grows.
 
-- [ ] **3.3 Hook navigation events.** Call `pushNavHistory` on:
+- [x] **3.3 Hook navigation events.** Call `pushNavHistory` on:
   - Go to Symbol accept
   - Go to Line accept
   - Tree item click (file open)
@@ -163,22 +163,22 @@ Rules: no Rust changes, no commit, no new dependency, absolute paths in commands
   - NOT on regular cursor movement
   - Verification: History updated on explicit navigation.
 
-- [ ] **3.4 Implement `navBack()`.** Alt+←:
+- [x] **3.4 Implement `navBack()`.** Alt+←:
   - If navIndex > 0, decrement and jump to entry
   - Verification: Back works.
 
-- [ ] **3.5 Implement `navForward()`.** Alt+→:
+- [x] **3.5 Implement `navForward()`.** Alt+→:
   - If navIndex < length - 1, increment and jump to entry
   - Verification: Forward works.
 
-- [ ] **3.6 Add Alt+←/→ shortcuts.** In keydown handler:
+- [x] **3.6 Add Alt+←/→ shortcuts.** In keydown handler:
   ```javascript
   if (e.altKey && !mod && k === 'ArrowLeft') { navBack(); e.preventDefault(); return; }
   if (e.altKey && !mod && k === 'ArrowRight') { navForward(); e.preventDefault(); return; }
   ```
   - Verification: Alt+←/→ works.
 
-- [ ] **3.7 Check:** Navigate to file A, then B; Alt+← returns to A; Alt+→ goes to B.
+- [x] **3.7 Check:** Navigate to file A, then B; Alt+← returns to A; Alt+→ goes to B.
 
 ## Stage 4: Tab MRU (Ctrl+Tab)
 

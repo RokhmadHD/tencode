@@ -30,6 +30,7 @@
     if (mod && !alt && e.code === 'Backquote') return true;                      // toggle panel / new terminal
     if (mod && !alt && shift && (key === 'p' || e.code === 'KeyP')) return true; // command palette
     if (alt && !mod && !shift && /^Digit[1-8]$/.test(e.code || '')) return true; // dev screens
+    if (alt && !mod && !shift && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) return true; // navigation history
     if (zoomDir && zoomDir(e) !== null) return true;                              // zoom in/out/reset
     if (mod && !alt && !shift && e.key === ',') return true;                      // settings
     // editor groups: Ctrl+1 and F6 are the way back to the editor; Ctrl+2/3/4 and Ctrl+\ are shell control bytes (NUL, FS)

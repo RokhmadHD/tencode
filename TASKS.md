@@ -297,6 +297,10 @@ Bukan dalam 13–20 (kandidat pasca-rilis): LSP (diagnostic/hover/go-def), debug
 
 - [x] **16.0 Stage 0 — Symbol extraction core** — `web/lang.js`: fungsi `Lang.symbols(text, langId)` dan parser regex untuk Rust, JS/TS, Python, Go, Markdown. `tools/symboltest.js` 19 cek lulus. Semua tool tests hijau (langtest: 42, completetest: 192, splittest: 39, synctest: 5, rendertest: 926381).
   - Hasil: `.agents/tasks/symbol-nav/verification.md`
+- [x] **16.1 Stage 1 — Go to Line (Ctrl+G)** — Palette mode `line`, parse "123" atau "123:45", lompat ke baris/kolom. `acceptGoToLine` di `web/app.js`. Shortcut terdaftar di KB.
+- [x] **16.2 Stage 2 — Go to Symbol (Ctrl+Shift+O)** — Palette mode `symbols`, filter fuzzy simbol dari buffer aktif, lompat ke definisi. `renderSymbolPicker`, `acceptGoToSymbol` di `web/app.js`. Shortcut terdaftar di KB.
+- [x] **16.3 Stage 3 — Navigation history (Alt+←/→)** — State `navHistory`/`navIndex` (maks 100 entri), `pushNavHistory` dipanggil saat Go to Line/Symbol dan buka file dari tree/palette, `navBack`/`navForward` untuk navigasi mundur/maju. Shortcuts Alt+Left/Right terdaftar di KB dan passThrough terminal. Palette commands "Go Back" / "Go Forward". Semua tool tests hijau (shortcutstest: 41 entries, 7 groups).
+  - Hasil: `.agents/tasks/symbol-navigation/stage3-verification.md`
 
 - [x] **16.1 Stage 1 — Go to Line (Ctrl+G)** — `web/app.js`: palette mode `line` (placeholder "Go to line…"), parsing "123" atau "123:45" (1-based), Ctrl+G shortcut, `Engine.reveal(line, col)` untuk lompat. Semua tool tests hijau (splittest: 39, synctest: 5, termtest: 8, shortcutstest: 38 KB keys, symboltest: 19). `node --check web/app.js web/engine.js` lulus.
   - Icon `i-hash` ditambahkan ke `web/index.html`.
