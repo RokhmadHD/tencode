@@ -65,7 +65,7 @@ const KB = {
     new: 'Ctrl N', open: 'Ctrl O', save: 'Ctrl S', close: 'Ctrl W',
     comment: 'Ctrl /', dupDown: 'Shift Alt ↓', dupUp: 'Shift Alt ↑', moveUp: 'Alt ↑', moveDown: 'Alt ↓',
     delLine: 'Ctrl ⇧ K', lineBelow: 'Ctrl Enter', lineAbove: 'Ctrl ⇧ Enter', selLine: 'Ctrl L',
-    find: 'Ctrl F', replace: 'Ctrl H',
+    find: 'Ctrl F', replace: 'Ctrl H', gotoLine: 'Ctrl G',
     zoomIn: 'Ctrl +', zoomOut: 'Ctrl -', zoomReset: 'Ctrl 0',
     newTerm: 'Ctrl ⇧ `',
     splitRight: 'Ctrl \\', moveTab: 'Ctrl ⇧ \\', focusNext: 'F6', focusPrev: 'Shift F6',
@@ -79,7 +79,7 @@ const KB = {
     new: '⌘ N', open: '⌘ O', save: '⌘ S', close: '⌘ W',
     comment: '⌘ /', dupDown: '⇧⌥ ↓', dupUp: '⇧⌥ ↑', moveUp: '⌥ ↑', moveDown: '⌥ ↓',
     delLine: '⌘⇧ K', lineBelow: '⌘ Enter', lineAbove: '⌘⇧ Enter', selLine: '⌘ L',
-    find: '⌘ F', replace: '⌘ H',
+    find: '⌘ F', replace: '⌘ H', gotoLine: '⌘ G',
     zoomIn: '⌘ +', zoomOut: '⌘ -', zoomReset: '⌘ 0',
     newTerm: '⌃ ⇧ `',
     splitRight: '⌘ \\', moveTab: '⌘⇧ \\', focusNext: 'F6', focusPrev: '⇧ F6',
@@ -1095,6 +1095,7 @@ const COMMANDS = [
   { g: 'Edit', icon: 'i-file', t: 'Editor: Toggle Autocomplete', d: 'Turn automatic suggestions on or off (Ctrl+Space still works)', act: 'toggleAcAuto' },
   { g: 'Edit', icon: 'i-file', t: 'Editor: Toggle Snippets in Suggestions', d: 'Show or hide code templates in the suggestion list', act: 'toggleAcSnip' },
   { g: 'Edit', icon: 'i-file', t: 'Select Line', d: 'Select the current line; repeat to extend', k: 'selLine', act: 'selectLine' },
+  { g: 'Edit', icon: 'i-hash', t: 'Go to Line…', d: 'Jump to a specific line number', k: 'gotoLine', act: 'gotoLine' },
   { g: 'Editor Groups', icon: 'i-file', t: 'Split Editor Right', d: 'Open the active file in a new group on the right', k: 'splitRight', act: 'splitRight' },
   { g: 'Editor Groups', icon: 'i-file', t: 'Split Editor Down', d: 'Open the active file in a new group below', act: 'splitDown' },
   { g: 'Editor Groups', icon: 'i-x', t: 'Close Editor Group', d: 'Merge the tabs into the neighbouring group', act: 'closeGroup' },
@@ -1244,6 +1245,10 @@ function renderPalette() {
     palIndex = 0;
     return;
   }
+  if (state.overlay === 'line') {
+    renderLinePicker(q);
+    return;
+  }
   if (state.overlay === 'commands') {
     let list;
     if (!q) {
@@ -1363,6 +1368,7 @@ const ACTIONS = {
       loadProjectFiles().then(() => { if (state.overlay === 'files') renderPalette(); });
     }
   },
+  gotoLine: () => openPalette('line'),
   toggleSidebar,
   toggleZen,
   togglePanel,
@@ -1460,6 +1466,7 @@ const PAL_MODES = {
   files: ['Search files by name…', 'Files', '#i-search'],
   branches: ['Select a branch to checkout…', 'Branch', '#i-git-branch'],
   'branch-name': ['New branch name (Enter to create)…', 'New Branch', '#i-git-branch'],
+  line: ['Go to line…', 'Line', '#i-hash'],
 };
 function paintPalMode(mode) {
   const [ph, label, icon] = PAL_MODES[mode] || PAL_MODES.commands;
@@ -2288,6 +2295,41 @@ function renderBranchPicker(q) {
   palIndex = !q && curRow >= 0 ? curRow : (q && list.length ? 1 : 0);
   paintPal();
 }
+
+// Go to Line picker: parse "123" or "123:45" (1-based line and column)
+function renderLinePicker(q) {
+  if (!q) {
+    palResults.appendChild(el('<div class="pal-empty">Enter a line number (e.g. 42 or 42:10)</div>'));
+    palIndex = 0;
+    return;
+  }
+  const m = /^(\d+)(?::(\d+))?$/.exec(q);
+  if (!m) {
+    palResults.appendChild(el('<div class="pal-err">Invalid line number</div>'));
+    palIndex = 0;
+    return;
+  }
+  const line = Number(m[1]);
+  const col = m[2] !== undefined ? Number(m[2]) : 1;
+  const row = el('<div class="pal-row" role="option"><svg class="icon pr-icon"><use href="#i-hash"/></svg><span class="pr-title">Go to line ' + line + (m[2] ? ', column ' + col : '') + '</span></div>');
+  row._item = { gotoLine: true, line, col };
+  palResults.appendChild(row);
+  palItems.push(row);
+  palIndex = 0;
+  paintPal();
+}
+
+function acceptGoToLine() {
+  const q = palInput.value.trim();
+  if (!q) return false;
+  const m = /^(\d+)(?::(\d+))?$/.exec(q);
+  if (!m) return false;
+  const line = Number(m[1]);
+  const col = m[2] !== undefined ? Number(m[2]) : 1;
+  closePalette();
+  window.Engine?.reveal(line, col);
+  return true;
+}
 async function submitBranchName() {
   const name = palInput.value.trim();
   const fail = (m) => {
@@ -2830,7 +2872,13 @@ window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') { e.preventDefault(); closePalette(); return; }
     if (e.key === 'ArrowDown') { e.preventDefault(); movePal(1); return; }
     if (e.key === 'ArrowUp') { e.preventDefault(); movePal(-1); return; }
-    if (e.key === 'Enter') { e.preventDefault(); if (state.overlay === 'branch-name') submitBranchNameOnce(); else runPal(palIndex); return; }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (state.overlay === 'branch-name') submitBranchNameOnce();
+      else if (state.overlay === 'line') acceptGoToLine();
+      else runPal(palIndex);
+      return;
+    }
     if (mod && !e.shiftKey && key === 'p') { e.preventDefault(); closePalette(); openPalette('files'); return; }
     if (mod && e.shiftKey && key === 'p') { e.preventDefault(); closePalette(); openPalette('commands'); return; }
     return; // typing goes to the input
@@ -2840,6 +2888,7 @@ window.addEventListener('keydown', (e) => {
   if (mod && e.shiftKey && key === 'p') { e.preventDefault(); openPalette('commands'); return; }
   if (mod && !e.shiftKey && key === 'k') { e.preventDefault(); openPalette('commands'); return; }
   if (mod && !e.shiftKey && key === 'p') { e.preventDefault(); openPalette('files'); return; }
+  if (mod && !e.shiftKey && key === 'g') { e.preventDefault(); openPalette('line'); return; }
   if (mod && key === 'b') { e.preventDefault(); toggleSidebar(); return; }
   if (mod && e.shiftKey && key === 'z') { e.preventDefault(); toggleZen(); return; }
   if (mod && !e.altKey && (e.code === 'Backquote' || e.key === '`' || e.key === '~')) {
