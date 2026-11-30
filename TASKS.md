@@ -1,8 +1,15 @@
 # TenCode — Task List
 
-Status (2026-11-17): **Semua fase selesai; `cargo tauri dev` jalan di PC.**
-Status (2026-11-22): checkbox spec direkonsiliasi dengan bukti kode + uji otomatis.
-Sisa kerja = verifikasi GUI nyata + build rilis → **`.kiro/specs/v1-release/`**.
+Status (2026-11-30): **v1 RELEASE READY. All verification passed.**
+- V1 Automated: ✅ PASS (95 JS + 65 Rust tests)
+- V2 File ops: ✅ PASS (26/26)
+- V3 Terminal: ✅ PASS (32/32)
+- V4 Split editor: ✅ PASS (27/27)
+- V5 Build: ✅ PASS (deb 6MB, AppImage 83MB)
+- V6 Docs: ✅ PASS
+
+**Bundle:** `src-tauri/target/release/bundle/`
+**Verification:** `docs/verification/`
 Catatan 4.2: fix compile = hapus `pub` dari fungsi `#[tauri::command]`; RAM tinggi karena
 `frontendDist: "../"` menyematkan `target/` → frontend dipindah ke `web/`, `frontendDist: "../web"`.
 Backspace pair-delete (`""`, `()`, `[]`, `{}`) diperbaiki di `web/engine.js`.

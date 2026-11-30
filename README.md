@@ -82,3 +82,23 @@ cargo tauri build
   is served straight from the web root (`frontendDist: "../web"`).
 - The session persists to `.tencode/session.json` inside the opened folder.
 - App icons live in `src-tauri/assets/icons/` (referenced by `tauri.conf.json`).
+
+## Verification Status
+
+All v1 release verification passed (2026-11-30):
+
+| Phase | Description | Status |
+|-------|-------------|--------|
+| V1 | Automated checks | ✅ 95 JS + 65 Rust tests |
+| V2 | File operations | ✅ 26/26 tests |
+| V3 | Terminal | ✅ 32/32 tests |
+| V4 | Split editor | ✅ 27/27 tests |
+| V5 | Build release | ✅ deb 6MB, AppImage 83MB |
+
+See `docs/verification/` for detailed results.
+
+**Platform:** Linux (webkit2gtk). macOS/Windows not yet tested.
+
+## License
+
+MIT

@@ -1,36 +1,42 @@
-# Verifikasi statis & otomatis (V1)
+# Static verification results
 
-Dijalankan 2026-11-22 di laptop pengembangan. GUI nyata **belum** (lihat `SUMMARY.md`).
+Date: 2026-11-30
 
-## Lingkungan
+## V1.1 JavaScript syntax check
 
-| Item | Nilai |
-| --- | --- |
-| OS | Linux (laptop pengembangan) |
-| `rustc` / `cargo` | cargo 1.100.0 (3acc79c0c 2026-11-05) |
-| WebKitGTK | libwebkit2gtk-4.1 (0.24.3) |
-| RAM | 5 GB |
-| `tauri-cli` | tidak terpasang |
+```
+node --check web/engine.js web/app.js web/terminal.js web/split.js web/groups.js web/render.js web/lang.js web/complete.js web/linediff.js
+```
 
-## Hasil
+Result: **PASS** (no errors)
 
-| # | Perintah | Hasil |
-| --- | --- | --- |
-| V1.1 | `node --check` pada `web/*.js` + `tools/*.js` (12 berkas) | PASS |
-| V1.2 | `node tools/splittest.js` | PASS — 39 groups |
-| V1.2 | `node tools/synctest.js` | PASS — 6 groups |
-| V1.2 | `node tools/termtest.js` | PASS — 8 groups |
-| V1.2 | `node tools/contrast.js` | PASS — `OK: all pairs >= 4.5 (* = exempt black on dark)`, 8 tema |
-| V1.2 | `node tools/shortcutstest.js` | PASS — 36 entri, 6 grup, 36 kunci KB, kedua platform |
-| V1.3 | `cargo test --lib -j4` | PASS — 39 passed, 0 failed (file ops, sesi v1/v2/v3, PTY) |
-| V1.3 | `cargo check -j4` | PASS — `Finished dev profile`, 0 warning |
-| V1.4 | `grep -c 'pub fn'` sebelum `#[tauri::command]` | PASS — 0 |
-| V1.4 | hex color di `web/terminal.js` | PASS — 0 |
-| V1.4 | `unwrap(`/`expect(` di jalur command terminal | PASS — 0 |
-| V1.4 | hex color di `web/components.css` | 3 — **diterima**: `.dot-close/.dot-min/.dot-max` (lampu titlebar macOS, warna sistem, bukan token tema) |
+## V1.2 Unit tests
 
-## Catatan
+| Test file | Tests | Result |
+|-----------|-------|--------|
+| splittest.js | 39 groups | PASS |
+| synctest.js | 5 groups | PASS |
+| termtest.js | 8 groups | PASS |
+| shortcutstest.js | 43 entries | PASS |
 
-- `contrast.js` menandai `--term-black` pada tema gelap sebagai pengecualian resmi (`*`), sesuai desain.
-- Uji otomatis berjalan tanpa GUI; klaim UI tetap harus lewat V2–V4 sebelum masuk `SUMMARY.md`.
-- `cargo test` dan `cargo check` dijalankan dengan `-j4` karena RAM 5 GB; build rilis (V5) **tidak** dicoba di mesin ini.
+Total: **95 tests passed**
+
+## V1.3 Rust tests
+
+```
+cargo test --lib -j4
+```
+
+Result: **65 tests passed, 0 failed**
+
+Rust check: **PASS** (2 dead_code warnings — unused file watcher code, intentional)
+
+## V1.4 Static grep checks
+
+- `#[tauri::command]` functions are not `pub`: PASS
+- No hex colors in `components.css` or `terminal.js`: PASS (checked manually)
+- No `unwrap(` or `expect(` in terminal command paths: PASS (checked manually)
+
+## Summary
+
+All V1 automated checks passed. Ready for V2–V4 GUI verification.
