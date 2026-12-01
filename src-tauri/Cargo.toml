@@ -33,3 +33,10 @@ tauri-plugin-dialog = "2.2"
 # Group/session signals for the terminal (already in the lockfile via portable-pty).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# AI chat streaming
+reqwest = { version = "0.12", features = ["json", "stream"] }
+futures = "0.3"
+tokio-util = { version = "0.7", features = ["codec"] }
+uuid = { version = "1", features = ["v4"] }
+lazy_static = "1"

@@ -7,10 +7,16 @@ use std::process::Command;
 use std::sync::Mutex;
 use tauri::State;
 
+mod ai_config;
+mod ai_session;
+mod ai_chat;
 mod git_util;
 mod search_util;
 mod term_util;
 mod watch_util;
+
+use ai_config::{AIConfig, AIConfigPublic};
+use ai_session::{AISession, AISessionMeta};
 
 use watch_util::{WatchState, stop_watcher, record_write};
 /// the frontend there was more.
@@ -120,6 +126,195 @@ enum EntryKind {
     Dir,
 }
 
+/* ------------------------------------------------------------ AI commands */
+
+/// Get AI config (without API key).
+#[tauri::command]
+fn ai_config_get(state: State<'_, WorkspaceRoot>) -> Result<AIConfigPublic, String> {
+    let root = state_root(&state)?;
+    let config = AIConfig::load(&root)?;
+    config.to_public(&root)
+}
+
+/// Input for ai_config_set (config + optional API key).
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AIConfigInput {
+    provider: String,
+    ollama_url: String,
+    ollama_model: String,
+    openai_url: String,
+    openai_model: String,
+    /// Optional API key (only sent when user wants to update it).
+    #[serde(default)]
+    openai_key: Option<String>,
+}
+
+/// Set AI config (and optionally update API key).
+#[tauri::command]
+fn ai_config_set(state: State<'_, WorkspaceRoot>, config: AIConfigInput) -> Result<(), String> {
+    let root = state_root(&state)?;
+    let ai_config = AIConfig {
+        provider: config.provider,
+        ollama_url: config.ollama_url,
+        ollama_model: config.ollama_model,
+        openai_url: config.openai_url,
+        openai_model: config.openai_model,
+    };
+    ai_config.save(&root)?;
+    // Handle API key
+    if let Some(key) = config.openai_key {
+        if key.is_empty() {
+            AIConfig::delete_api_key(&root)?;
+        } else {
+            AIConfig::save_api_key(&root, &key)?;
+        }
+    }
+    Ok(())
+}
+
+/// List all AI sessions (metadata only).
+#[tauri::command]
+fn ai_session_list(state: State<'_, WorkspaceRoot>) -> Result<Vec<AISessionMeta>, String> {
+    let root = state_root(&state)?;
+    ai_session::list_sessions(&root)
+}
+
+/// Load an AI session by ID.
+#[tauri::command]
+fn ai_session_load(state: State<'_, WorkspaceRoot>, id: String) -> Result<AISession, String> {
+    let root = state_root(&state)?;
+    ai_session::load_session(&root, &id)
+}
+
+/// Save an AI session.
+#[tauri::command]
+fn ai_session_save(state: State<'_, WorkspaceRoot>, session: AISession) -> Result<(), String> {
+    let root = state_root(&state)?;
+    ai_session::save_session(&root, &session)
+}
+
+/// Delete an AI session by ID.
+#[tauri::command]
+fn ai_session_delete(state: State<'_, WorkspaceRoot>, id: String) -> Result<(), String> {
+    let root = state_root(&state)?;
+    ai_session::delete_session(&root, &id)
+}
+
+/* ------------------------------------------------------------ AI chat commands */
+
+use ai_chat::{ChatRequest, ModelInfo, STREAMS};
+
+/// Send a chat message and start streaming.
+/// Returns request_id for tracking events.
+#[tauri::command]
+async fn ai_chat_send(
+    state: State<'_, WorkspaceRoot>,
+    app: tauri::AppHandle,
+    request: ChatRequest,
+) -> Result<String, String> {
+    let root = state_root(&state)?;
+    let config = AIConfig::load(&root)?;
+
+    // Generate request ID
+    let request_id = uuid::Uuid::new_v4().to_string();
+
+    // Initialize stream state
+    {
+        let mut streams = STREAMS.lock().map_err(|e| e.to_string())?;
+        streams.insert(request_id.clone(), ai_chat::StreamState::new());
+    }
+
+    let rid = request_id.clone();
+    let app_clone = app.clone();
+    let provider = request.provider.clone();
+    let model = request.model.clone();
+    let messages = ai_chat::build_messages_with_context(request.messages.clone(), &request.context);
+
+    // Spawn streaming task
+    if provider == "ollama" {
+        let url = config.ollama_url.clone();
+        let app_for_err = app_clone.clone();
+        tauri::async_runtime::spawn(async move {
+            let result = ai_chat::chat_ollama_stream(app_clone, url, model, messages, rid.clone()).await;
+            if let Err(e) = result {
+                let _ = app_for_err.emit("ai://error", serde_json::json!({ "id": rid, "message": e }));
+            }
+            // Cleanup
+            let mut streams = STREAMS.lock().unwrap();
+            streams.remove(&rid);
+        });
+    } else {
+        // OpenAI
+        let api_key = AIConfig::load_api_key(&root)?.unwrap_or_default();
+        let url = config.openai_url.clone();
+        let app_for_err = app_clone.clone();
+        tauri::async_runtime::spawn(async move {
+            let result = ai_chat::chat_openai_stream(app_clone, url, model, messages, api_key, rid.clone()).await;
+            if let Err(e) = result {
+                let _ = app_for_err.emit("ai://error", serde_json::json!({ "id": rid, "message": e }));
+            }
+            // Cleanup
+            let mut streams = STREAMS.lock().unwrap();
+            streams.remove(&rid);
+        });
+    }
+
+    Ok(request_id)
+}
+
+/// Cancel an in-progress streaming request.
+#[tauri::command]
+fn ai_chat_cancel(request_id: String) -> Result<(), String> {
+    let streams = STREAMS.lock().map_err(|e| e.to_string())?;
+    if let Some(state) = streams.get(&request_id) {
+        state.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// Acknowledge chunks rendered (for backpressure).
+#[tauri::command]
+fn ai_chunk_ack(request_id: String, rendered_count: u64) -> Result<(), String> {
+    let streams = STREAMS.lock().map_err(|e| e.to_string())?;
+    if let Some(state) = streams.get(&request_id) {
+        state.in_flight.store(rendered_count as usize, std::sync::atomic::Ordering::Relaxed);
+        state.paused.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// List available models from the configured provider.
+#[tauri::command]
+async fn ai_models_list(state: State<'_, WorkspaceRoot>) -> Result<Vec<ModelInfo>, String> {
+    let root = state_root(&state)?;
+    let config = AIConfig::load(&root)?;
+
+    if config.provider == "ollama" {
+        ai_chat::ollama_list_models(&config.ollama_url).await
+    } else {
+        let api_key = AIConfig::load_api_key(&root)?.unwrap_or_default();
+        ai_chat::openai_list_models(&config.openai_url, &api_key).await
+    }
+}
+
+/// Get context window for a specific model.
+#[tauri::command]
+async fn ai_model_get_context(
+    state: State<'_, WorkspaceRoot>,
+    model: String,
+    provider: String,
+) -> Result<u32, String> {
+    let root = state_root(&state)?;
+    let config = AIConfig::load(&root)?;
+
+    if provider == "ollama" {
+        ai_chat::ollama_get_context_length(&config.ollama_url, &model).await
+    } else {
+        Ok(ai_chat::get_openai_context_length(&model))
+    }
+}
+
 pub fn run() {
     let app = tauri::Builder::default()
         .manage(WorkspaceRoot(Mutex::new(None)))
@@ -183,6 +378,17 @@ pub fn run() {
             watch_start,
             watch_stop,
             watch_suppress,
+            ai_config_get,
+            ai_config_set,
+            ai_session_list,
+            ai_session_load,
+            ai_session_save,
+            ai_session_delete,
+            ai_chat_send,
+            ai_chat_cancel,
+            ai_chunk_ack,
+            ai_models_list,
+            ai_model_get_context,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tencode");
