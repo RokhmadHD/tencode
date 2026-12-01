@@ -1,0 +1,51 @@
+{
+  "javascript": [
+    {
+      "label": "console.log",
+      "insert": "console.log(${1:value});",
+      "detail": "Log output to console"
+    },
+    {
+      "label": "arrow-function",
+      "insert": "const ${1:name} = (${2:params}) => {\n\t${3}\n};",
+      "detail": "Arrow function expression"
+    },
+    {
+      "label": "async-function",
+      "insert": "async function ${1:name}(${2:params}) {\n\t${3}\n}",
+      "detail": "Async function declaration"
+    },
+    {
+      "label": "try-catch",
+      "insert": "try {\n\t${1}\n} catch (error) {\n\tconsole.error(error);\n}",
+      "detail": "Try-catch block"
+    }
+  ],
+  "rust": [
+    {
+      "label": "fn",
+      "insert": "fn ${1:name}(${2:params})${3: -> ${4:return_type}} {\n\t${5}\n}",
+      "detail": "Function declaration"
+    },
+    {
+      "label": "pub-fn",
+      "insert": "pub fn ${1:name}(${2:params})${3: -> ${4:return_type}} {\n\t${5}\n}",
+      "detail": "Public function declaration"
+    },
+    {
+      "label": "struct",
+      "insert": "struct ${1:Name} {\n\t${2}\n}",
+      "detail": "Struct declaration"
+    },
+    {
+      "label": "impl",
+      "insert": "impl ${1:Type} {\n\t${2}\n}",
+      "detail": "Implementation block"
+    },
+    {
+      "label": "test",
+      "insert": "#[test]\nfn ${1:test_name}() {\n\t${2}\n}",
+      "detail": "Test function"
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "manifestVersion": 1,
+  "name": "example-extension",
+  "version": "1.0.0",
+  "description": "Example extension demonstrating TenCode extension API",
+  "author": "TenCode",
+  "main": "main.js",
+  "activationEvents": ["onStartup"],
+  "permissions": [
+    "commands.register",
+    "commands.invoke",
+    "statusBar.register",
+    "snippets.register",
+    "messages.show",
+    "buffers.read"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "exampleExtension.currentTime",
+        "title": "Show Current Time"
+      },
+      {
+        "command": "exampleExtension.insertTimestamp",
+        "title": "Insert Timestamp"
+      }
+    ],
+    "snippets": [
+      {
+        "file": "snippets.json"
+      }
+    ]
+  }
+}
