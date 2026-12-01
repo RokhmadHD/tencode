@@ -169,6 +169,8 @@ pub fn run() {
             delete_entry,
             duplicate_entry,
             reveal_in_file_manager,
+            list_extensions,
+            read_extension_file,
             term_spawn,
             term_write,
             term_resize,
@@ -1277,6 +1279,80 @@ fn reveal_in_file_manager(state: State<'_, WorkspaceRoot>, path: String) -> Resu
         let _ = child.wait();
     });
     Ok(())
+}
+
+/* ------------------------------------------------------------ extensions */
+
+/// Validate extension name: alphanumeric and hyphens only, no leading/trailing hyphen.
+fn valid_ext_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("Extension name cannot be empty".to_string());
+    }
+    if name.len() > 64 {
+        return Err("Extension name too long (max 64)".to_string());
+    }
+    if name.starts_with('-') || name.ends_with('-') {
+        return Err("Extension name cannot start or end with hyphen".to_string());
+    }
+    if !name.chars().all(|c| c.is_alphanumeric() || c == '-') {
+        return Err("Extension name can only contain alphanumeric characters and hyphens".to_string());
+    }
+    Ok(())
+}
+
+/// List installed extensions: subdirectories under `.tencode/extensions/`.
+/// Returns an empty vector if no workspace or no extensions directory.
+#[tauri::command]
+async fn list_extensions(state: State<'_, WorkspaceRoot>) -> Result<Vec<String>, String> {
+    let root = match state.0.lock().map_err(|e| e.to_string())?.clone() {
+        Some(r) => r,
+        None => return Ok(vec![]),
+    };
+    let ext_dir = root.join(".tencode").join("extensions");
+    if !ext_dir.is_dir() {
+        return Ok(vec![]);
+    }
+    let mut names: Vec<String> = Vec::new();
+    let entries = fs::read_dir(&ext_dir).map_err(|e| e.to_string())?;
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if valid_ext_name(&name).is_ok() && entry.path().is_dir() {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Read a file from an extension directory with path traversal protection.
+/// The extension name is validated, and the resolved path must stay within the extension directory.
+#[tauri::command]
+async fn read_extension_file(
+    state: State<'_, WorkspaceRoot>,
+    name: String,
+    file: String,
+) -> Result<String, String> {
+    valid_ext_name(&name)?;
+    // Reject path traversal in file argument
+    if file.contains("..") || file.contains('\\') || file.starts_with('/') {
+        return Err("Invalid file path".to_string());
+    }
+    if file.is_empty() {
+        return Err("File path cannot be empty".to_string());
+    }
+    let root = state.0.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "No folder open".to_string())?;
+    let ext_dir = root.join(".tencode").join("extensions").join(&name);
+    if !ext_dir.is_dir() {
+        return Err(format!("Extension '{}' not found", name));
+    }
+    let ext_dir_canon = fs::canonicalize(&ext_dir).map_err(|e| e.to_string())?;
+    let path = ext_dir.join(&file);
+    let canon = fs::canonicalize(&path).map_err(|e| e.to_string())?;
+    if !canon.starts_with(&ext_dir_canon) {
+        return Err("Path is outside the extension directory".to_string());
+    }
+    fs::read_to_string(&canon).map_err(|e| e.to_string())
 }
 
 /* -------------------------------------------------------------- terminal */

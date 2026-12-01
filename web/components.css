@@ -460,6 +460,11 @@ html[data-platform="mac"] .linux-controls { display: none; }
   border: 1px solid var(--border-strong);
   border-radius: 4px; padding: 2px 7px;
 }
+.ext-empty {
+  padding: 16px;
+  color: var(--text-muted);
+  font-size: var(--fs-small);
+}
 
 /* ============================== outline panel ============================== */
 .outline-body {
@@ -791,6 +796,13 @@ html[data-platform="mac"] .linux-controls { display: none; }
 }
 .sb-item:hover { background: var(--bg-hover); color: var(--text); }
 .sb-item .icon { width: 12px; height: 12px; color: var(--text-faint); }
+.sb-ext {
+  font-size: var(--fs-small);
+  color: var(--text-muted);
+  cursor: default;
+  user-select: none;
+}
+.sb-ext:hover { color: var(--text); }
 .sb-branch[hidden], .sb-sync[hidden], .tb-branch[hidden] { display: none; }
 .sb-bname { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sb-sync { color: var(--text-faint); font-variant-numeric: tabular-nums; white-space: nowrap; }

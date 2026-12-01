@@ -1015,5 +1015,30 @@
     return parser ? parser(text) : [];
   }
 
-  return { LANGS, KW, LINE_CAP, scanLine, lex, def, symbols };
+  /* ===== extension API ===== */
+  function register(id, langDef) {
+    if (!id || typeof id !== 'string') { console.warn('Lang.register: invalid id'); return { dispose: () => {} }; }
+    if (LANGS[id]) { console.warn('Lang.register: ' + id + ' already registered'); return { dispose: () => {} }; }
+    if (!langDef || typeof langDef !== 'object') { console.warn('Lang.register: invalid langDef'); return { dispose: () => {} }; }
+    if (typeof langDef.init !== 'function') { console.warn('Lang.register: init must be a function'); return { dispose: () => {} }; }
+    if (typeof langDef.scan !== 'function') { console.warn('Lang.register: scan must be a function'); return { dispose: () => {} }; }
+    if (langDef.cap !== undefined && typeof langDef.cap !== 'number') { console.warn('Lang.register: cap must be a number'); return { dispose: () => {} }; }
+    if (langDef.stateless !== undefined && typeof langDef.stateless !== 'boolean') { console.warn('Lang.register: stateless must be a boolean'); return { dispose: () => {} }; }
+    let state;
+    try { state = langDef.init(); } catch (e) { console.warn('Lang.register: init() threw:', e); return { dispose: () => {} }; }
+    try { JSON.stringify(state); } catch (e) { console.warn('Lang.register: state is not JSON-serializable'); return { dispose: () => {} }; }
+    try {
+      const mockPush = () => {};
+      langDef.scan('test line', state, mockPush);
+    } catch (e) { console.warn('Lang.register: scan test failed:', e); return { dispose: () => {} }; }
+    LANGS[id] = {
+      init: langDef.init,
+      scan: langDef.scan,
+      cap: langDef.cap !== undefined ? langDef.cap : LINE_CAP,
+      stateless: !!langDef.stateless
+    };
+    return { dispose: () => { delete LANGS[id]; } };
+  }
+
+  return { LANGS, KW, LINE_CAP, scanLine, lex, def, symbols, register };
 });

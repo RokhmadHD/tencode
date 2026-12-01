@@ -1096,6 +1096,67 @@ let palIndex = 0;
 
 /* ------------------------------------------------------------ mock data */
 
+// Extension system integration
+const extensionCommands = new Map();  // id → {handler, options, extension}
+const sbExtItems = new Map();         // id → {element, extension, handlerId}
+const extEventHandlers = new Map();   // type → Set<handler>
+
+function registerExtensionCommand(id, handler, options = {}) {
+  extensionCommands.set(id, { handler, options, extension: options.extension || null });
+  return { dispose: () => extensionCommands.delete(id) };
+}
+
+function registerStatusBarItem(item, handlerId) {
+  const el = document.createElement('div');
+  el.className = 'sb-item sb-ext';
+  el.textContent = item.text || '';
+  if (item.tooltip) el.title = item.tooltip;
+  if (item.position === 'left') $('.sb-left')?.appendChild(el);
+  else $('.sb-right')?.appendChild(el);
+  if (handlerId) {
+    el.addEventListener('click', () => window.ExtensionSystem?.invokeHandler(handlerId));
+  }
+  sbExtItems.set(item.id || `ext-${Date.now()}`, { element: el, extension: item.extension, handlerId });
+  return { dispose: () => { el.remove(); sbExtItems.delete(item.id); } };
+}
+
+function emitExtensionEvent(type, data) {
+  const handlers = extEventHandlers.get(type);
+  if (!handlers) return;
+  for (const h of handlers) {
+    try { h(data); } catch (e) { console.warn('extension event handler error:', e); }
+  }
+}
+
+function registerExtensionEventHandler(type, handler) {
+  if (!extEventHandlers.has(type)) extEventHandlers.set(type, new Set());
+  extEventHandlers.get(type).add(handler);
+  return { dispose: () => extEventHandlers.get(type)?.delete(handler) };
+}
+
+function renderExtensionsPanel() {
+  const list = $('.ext-list');
+  if (!list) return;
+  list.textContent = '';
+  const ext = window.ExtensionSystem;
+  if (!ext || !ext.extensions || ext.extensions.size === 0) {
+    list.appendChild(el('<div class="ext-empty">No extensions installed</div>'));
+    return;
+  }
+  for (const [id, info] of ext.extensions) {
+    const row = el(`<div class="ext-row"><span class="ext-name"></span><span class="ext-ver"></span><span class="ext-state"></span></div>`);
+    row.querySelector('.ext-name').textContent = info.name || id;
+    row.querySelector('.ext-ver').textContent = info.version || '';
+    row.querySelector('.ext-state').textContent = info.state || 'inactive';
+    list.appendChild(row);
+  }
+}
+
+// Expose extension registration functions on window
+window.registerExtensionCommand = registerExtensionCommand;
+window.registerStatusBarItem = registerStatusBarItem;
+window.registerExtensionEventHandler = registerExtensionEventHandler;
+
 const COMMANDS = [
   { g: 'File', icon: 'i-plus', t: 'New File', d: 'Create an empty file in the workspace', k: 'new', act: 'fileNew' },
   { g: 'File', icon: 'i-folder', t: 'New Folder', d: 'Create a folder in the tree', act: 'fileNewFolder' },
@@ -1305,6 +1366,22 @@ function renderPalette() {
       }
       palItems.push(commandRow(c));
     });
+    // Add extension commands under 'Extensions' group
+    if (extensionCommands.size > 0) {
+      const extList = [...extensionCommands.entries()].map(([id, cmd]) => ({
+        g: 'Extensions', icon: 'i-zap', t: cmd.options.title || id, d: cmd.options.description || '', isExtension: true, extId: id, handler: cmd.handler,
+      }));
+      if (q) {
+        const filtered = extList.map((c) => { const m = fuzzy(q, c.t); return m && { ...c, m, hlT: hl(c.t, m.idxs) }; })
+          .filter(Boolean).sort((a, b) => b.m.score - a.m.score);
+        filtered.forEach((c) => palItems.push(commandRow(c)));
+      } else {
+        if (!q && lastGroup !== 'Extensions') {
+          palResults.appendChild(el(`<div class="pal-group">Extensions</div>`));
+        }
+        extList.forEach((c) => palItems.push(commandRow(c)));
+      }
+    }
   } else if (!q) {
     const files = quickOpenFiles();
     const openPaths = window.Split ? window.Split.tabIds() : [];
@@ -1386,6 +1463,10 @@ function runPal(i) {
   if (item.name !== undefined) { // mock file row
     const tab = TAB_FOR_FILE[item.name];
     if (tab) activateTab(tab);
+    return;
+  }
+  if (item.isExtension) {
+    try { item.handler?.(); } catch (e) { console.warn('extension command error:', e); }
     return;
   }
   ACTIONS[item.act]?.();
@@ -3141,6 +3222,11 @@ async function bootTauri() {
   initWatcherHooks();
   await startWatcher();
   setScreen('editor');
+  // Load extensions after workspace is ready
+  if (window.ExtensionSystem?.loadAll) {
+    await window.ExtensionSystem.loadAll();
+    renderExtensionsPanel();
+  }
 }
 
 /* ========================================================== settings === */
@@ -3541,11 +3627,16 @@ if (window.Engine) {
     syncGutterAsk();
     Engine.onGutterNeed = gutterNeed;
     Engine.onGutterClick = gutterClick;
-    Engine.onSaved = gutterSaved;
+    Engine.onSaved = (id) => {
+      gutterSaved(id);
+      emitExtensionEvent('buffer:save', { id });
+    };
   }
-  Engine.onSel = ({ line, col, cursorCount }) => {
+  Engine.onSel = (data) => {
+    const { line, col, cursorCount } = data;
     const text = cursorCount > 1 ? `Ln ${line}, Col ${col} (primary of ${cursorCount})` : `Ln ${line}, Col ${col}`;
     $('#sb-pos span').textContent = text;
+    emitExtensionEvent('selection:change', data);
   };
   Engine.onDirty = (id) => window.Split?.markDirty(id);   // every tab of this file, in every group
   // untitled buffers under Tauri ask for a path first, then take the normal save path

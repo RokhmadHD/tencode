@@ -18,6 +18,16 @@
   const hasWin = typeof window !== 'undefined';
   const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
 
+  /* ------------------------------------------------------ snippet providers (extension API) */
+  const snippetProviders = [];
+  function addSnippetProvider(id, provider) {
+    if (!id || typeof id !== 'string') { console.warn('Complete.addSnippetProvider: invalid id'); return { dispose: () => {} }; }
+    if (!provider || typeof provider.provideSnippets !== 'function') { console.warn('Complete.addSnippetProvider: provider must have provideSnippets method'); return { dispose: () => {} }; }
+    const entry = { id, provider };
+    snippetProviders.push(entry);
+    return { dispose: () => { const i = snippetProviders.indexOf(entry); if (i >= 0) snippetProviders.splice(i, 1); } };
+  }
+
   /* ------------------------------------------------------------- words */
 
   const RULES = new Map();
@@ -318,6 +328,15 @@
       if (s.label === '!' && q !== '!') continue;
       push(s.label, 'snippet', 'snippet', s.label.toLowerCase(), 0, s.body);
     }
+    for (const { provider } of snippetProviders) {
+      let ext;
+      try { ext = provider.provideSnippets({ lang: buf.lang, path: buf.path }); } catch (e) { continue; }
+      if (!Array.isArray(ext)) continue;
+      for (const s of ext) {
+        if (!s || typeof s.label !== 'string' || typeof s.body !== 'string') continue;
+        push(s.label, 'snippet', 'snippet', s.label.toLowerCase(), 0, s.body);
+      }
+    }
     for (const w of kws) if (!snipSet.has(w)) push(w, 'keyword', 'keyword', w.toLowerCase(), 0);
 
     const multi = buffers.length > 1;
@@ -611,5 +630,6 @@
     LIMITS, wordRules, createIndex, sync, setLang, setKeywords, step,
     score, positions, prefixAt, query, SNIPPETS,
     parseSnippet, expand, snipStart, snipSel, snipNext, snipPrev, snipValid, snipHull, snipInPrimary, snipUpdate,
+    addSnippetProvider,
   };
 });

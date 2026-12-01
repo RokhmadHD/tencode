@@ -3533,6 +3533,8 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
       v.find.recompute();
     }
     v.paintStatus();
+    // Emit editor:focus event for extensions
+    if (window.emitExtensionEvent) window.emitExtensionEvent('editor:focus', { viewId: id });
     return true;
   }
 
@@ -3542,6 +3544,8 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
   function release(id) {
     const buf = buffers.get(id);
     if (!buf || buf.shown > 0) return false;
+    // Emit buffer:close event for extensions before deletion
+    if (window.emitExtensionEvent) window.emitExtensionEvent('buffer:close', { id });
     gutDispose(buf);
     buffers.delete(id);
     return true;
@@ -3582,6 +3586,8 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
       // only get a real path through Save As
       buf.path = id.startsWith('untitled:') ? null : id;
       buffers.set(id, buf);
+      // Emit buffer:open event for extensions
+      if (window.emitExtensionEvent) window.emitExtensionEvent('buffer:open', { id, path: buf.path, name, lang });
       return true;
     },
     gutter,
@@ -3592,6 +3598,13 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     onGutterClick: null,   // (id): click on a gutter marker (app.js opens the diff)
     get activeView() { return activeView?.id ?? null; },
     get activeId() { return activeView?.buf?.id ?? null; },
+  };
+
+  // Helper for extensions: get active buffer info
+  window.getActiveBuffer = function() {
+    const buf = activeView?.buf;
+    if (!buf) return null;
+    return { path: buf.path, name: buf.name, lang: buf.lang, lineCount: buf.lines.length };
   };
 
   window.Engine = Engine;
