@@ -3623,6 +3623,7 @@ if (gearMenu) {
 $$('.rail-btn').forEach((b) => b.addEventListener('click', (e) => {
   const v = b.dataset.view;
   if (v === 'settings') { toggleGearMenu(e.detail === 0); return; }
+  if (v === 'ai') { window.AISidebar?.toggle(); return; }  // AI is a right sidebar, not in the left sidebar
   if (state.screen !== 'editor' || state.view !== v) { showView(v); return; }
   toggleSidebar(); // clicking the active view toggles the sidebar
 }));
@@ -3730,3 +3731,5 @@ if (TAURI) {
   // bring the mock cursor row into view once layout settles
   requestAnimationFrame(() => window.Engine?.scrollToLine(24, 'center'));
 }
+// Initialize AI sidebar (no-op in browser if TAURI is null)
+window.AISidebar?.init();

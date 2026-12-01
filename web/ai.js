@@ -441,15 +441,18 @@
   // ==================== Panel Toggle ====================
   function toggle() {
     const app = document.getElementById('app');
+    const panel = document.getElementById('ai-panel');
     if (!app) return;
 
     const isOpen = app.classList.contains('ai-open');
     if (isOpen) {
       app.classList.remove('ai-open');
       app.classList.add('ai-collapsed');
+      if (panel) panel.hidden = true;
     } else {
       app.classList.remove('ai-collapsed');
       app.classList.add('ai-open');
+      if (panel) panel.hidden = false;
     }
   }
 
