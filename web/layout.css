@@ -57,7 +57,7 @@ body {
 .main {
   grid-area: main;
   display: grid;
-  grid-template-columns: var(--w-sidebar) 4px minmax(0, 1fr);
+  grid-template-columns: var(--w-sidebar) 4px minmax(0, 1fr) 4px var(--w-ai, 0px);
   grid-template-rows: minmax(0, 1fr);
   min-width: 0;
   min-height: 0;
@@ -66,6 +66,8 @@ body {
 .sidebar  { grid-column: 1; grid-row: 1; }
 .resizer-v { grid-column: 2; grid-row: 1; }
 .workspace { grid-column: 3; grid-row: 1; }
+.resizer-ai { grid-column: 4; grid-row: 1; }
+.ai-panel { grid-column: 5; grid-row: 1; }
 
 .sidebar { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .workspace { min-width: 0; min-height: 0; }
@@ -205,3 +207,28 @@ body.dragging[data-drag="row"] { cursor: row-resize; }
 body.dragging[data-drag="tab"] { cursor: grabbing; }
 /* no-guides toggle (Settings → Editor) */
 .no-guides .lc { background-image: none !important; }
+
+/* ---------- AI panel (right sidebar) ---------- */
+.ai-panel {
+  min-width: 0;
+  min-height: 0;
+  display: none;
+  flex-direction: column;
+  background: var(--bg-sidebar);
+  border-left: 1px solid var(--border);
+  width: var(--w-ai, 320px);
+}
+.app.ai-open .ai-panel { display: flex; }
+.app.ai-open .main { grid-template-columns: var(--w-sidebar) 4px minmax(0, 1fr) 4px var(--w-ai, 320px); }
+/* AI panel with sidebar collapsed */
+.app.ai-open.sidebar-collapsed .main { grid-template-columns: 0 0 minmax(0, 1fr) 4px var(--w-ai, 320px); }
+/* AI panel resizer */
+.resizer-ai {
+  cursor: col-resize;
+  display: none;
+}
+.app.ai-open .resizer-ai { display: block; }
+.resizer-ai::before { top: 0; bottom: 0; left: 1px; width: 2px; }
+/* Zen mode hides AI panel */
+.app.zen .ai-panel,
+.app.zen .resizer-ai { display: none; }

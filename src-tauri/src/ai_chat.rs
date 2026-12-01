@@ -8,14 +8,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 
-use crate::ai_config::AIConfig;  // used in lib.rs commands
+// AIConfig is used in lib.rs commands, not directly here
 
 // Constants
 pub const ACK_THRESHOLD: usize = 16 * 1024; // 16 KB
 pub const WINDOW_SIZE: usize = 256 * 1024; // 256 KB
 pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
+const PAUSE_POLL_INTERVAL_MS: u64 = 10;
 
 // Module-level state for stream management
 lazy_static::lazy_static! {
@@ -38,9 +40,58 @@ impl StreamState {
     }
 }
 
+/// Take UTF-8 from byte buffer without splitting multibyte sequences.
+/// Incomplete sequences stay in the buffer for the next call.
+/// Invalid bytes become U+FFFD replacement character.
+fn take_utf8_from_bytes(buf: &mut Vec<u8>) -> String {
+    let mut out = String::new();
+    let mut pos = 0;
+    let end = buf.len();
+
+    while pos < end {
+        match std::str::from_utf8(&buf[pos..end]) {
+            Ok(s) => {
+                out.push_str(s);
+                pos = end;
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                out.push_str(std::str::from_utf8(&buf[pos..pos + valid]).unwrap_or(""));
+                pos += valid;
+                match e.error_len() {
+                    Some(k) => {
+                        // Invalid byte sequence in the middle
+                        out.push('\u{FFFD}');
+                        pos += k;
+                    }
+                    None => {
+                        // Incomplete sequence at the end - keep in buffer
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    buf.drain(..pos);
+    out
+}
+
+/// Check if paused (for backpressure). Returns (should_wait, cancelled).
+/// Does NOT hold the lock - safe to call before await.
+fn check_paused(request_id: &str) -> (bool, bool) {
+    let Ok(streams) = STREAMS.lock() else { return (false, true) };
+    if let Some(state) = streams.get(request_id) {
+        let cancelled = state.cancelled.load(Ordering::Relaxed);
+        let paused = state.paused.load(Ordering::Relaxed);
+        (paused && !cancelled, cancelled)
+    } else {
+        (false, true) // State removed = treat as cancelled
+    }
+}
+
 // ==================== DTOs ====================
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatMessage {
     pub role: String,
@@ -157,28 +208,34 @@ pub async fn chat_ollama_stream(
     }
 
     let mut stream = response.bytes_stream();
-    let mut buffer = String::new();
+    let mut byte_buf: Vec<u8> = Vec::new(); // Byte buffer for UTF-8 safety
+    let mut line_buf = String::new();
     let mut eval_count: Option<u64> = None;
 
     while let Some(chunk) = stream.next().await {
-        // Check cancellation
-        {
-            let streams = STREAMS.lock().map_err(|e| e.to_string())?;
-            if let Some(state) = streams.get(&request_id) {
-                if state.cancelled.load(Ordering::Relaxed) {
-                    let _ = app.emit("ai://done", serde_json::json!({ "id": request_id }));
-                    return Ok(());
-                }
-            }
+        // Check cancellation and backpressure pause
+        let (paused, cancelled) = check_paused(&request_id);
+        if cancelled {
+            let _ = app.emit("ai://done", serde_json::json!({ "id": request_id }));
+            return Ok(());
+        }
+        // Backpressure: skip reading if paused, wait a bit and retry
+        if paused {
+            std::thread::sleep(Duration::from_millis(PAUSE_POLL_INTERVAL_MS));
+            continue;
         }
 
         let chunk = chunk.map_err(|e| e.to_string())?;
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        byte_buf.extend_from_slice(&chunk);
+
+        // Convert bytes to string safely (handles multibyte splits)
+        let text = take_utf8_from_bytes(&mut byte_buf);
+        line_buf.push_str(&text);
 
         // Process complete lines (NDJSON)
-        while let Some(pos) = buffer.find('\n') {
-            let line = buffer[..pos].trim().to_string();
-            buffer = buffer[pos + 1..].to_string();
+        while let Some(pos) = line_buf.find('\n') {
+            let line = line_buf[..pos].trim().to_string();
+            line_buf = line_buf[pos + 1..].to_string();
 
             if line.is_empty() {
                 continue;
@@ -373,27 +430,33 @@ pub async fn chat_openai_stream(
     }
 
     let mut stream = response.bytes_stream();
-    let mut buffer = String::new();
+    let mut byte_buf: Vec<u8> = Vec::new(); // Byte buffer for UTF-8 safety
+    let mut line_buf = String::new();
 
     while let Some(chunk) = stream.next().await {
-        // Check cancellation
-        {
-            let streams = STREAMS.lock().map_err(|e| e.to_string())?;
-            if let Some(state) = streams.get(&request_id) {
-                if state.cancelled.load(Ordering::Relaxed) {
-                    let _ = app.emit("ai://done", serde_json::json!({ "id": request_id }));
-                    return Ok(());
-                }
-            }
+        // Check cancellation and backpressure pause
+        let (paused, cancelled) = check_paused(&request_id);
+        if cancelled {
+            let _ = app.emit("ai://done", serde_json::json!({ "id": request_id }));
+            return Ok(());
+        }
+        // Backpressure: skip reading if paused, wait a bit and retry
+        if paused {
+            std::thread::sleep(Duration::from_millis(PAUSE_POLL_INTERVAL_MS));
+            continue;
         }
 
         let chunk = chunk.map_err(|e| e.to_string())?;
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        byte_buf.extend_from_slice(&chunk);
+
+        // Convert bytes to string safely (handles multibyte splits)
+        let text = take_utf8_from_bytes(&mut byte_buf);
+        line_buf.push_str(&text);
 
         // Process SSE format: "data: {...}\n\n"
-        while let Some(pos) = buffer.find("\n\n") {
-            let lines_str = buffer[..pos].to_string();
-            buffer = buffer[pos + 2..].to_string();
+        while let Some(pos) = line_buf.find("\n\n") {
+            let lines_str = line_buf[..pos].to_string();
+            line_buf = line_buf[pos + 2..].to_string();
 
             for line in lines_str.lines() {
                 let line = line.trim();
@@ -519,4 +582,192 @@ pub fn build_messages_with_context(
 
     full_messages.extend(messages);
     full_messages
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ========== UTF-8 take_utf8_from_bytes tests ==========
+
+    #[test]
+    fn utf8_ascii_and_empty() {
+        let mut buf = b"hello".to_vec();
+        assert_eq!(take_utf8_from_bytes(&mut buf), "hello");
+        assert!(buf.is_empty());
+
+        let mut empty: Vec<u8> = vec![];
+        assert_eq!(take_utf8_from_bytes(&mut empty), "");
+    }
+
+    #[test]
+    fn utf8_multibyte_preserved() {
+        // Test that multibyte characters split across chunks are preserved
+        let text = "hello世界";
+        let bytes = text.as_bytes();
+
+        // Split after "hello" (within first 5 bytes)
+        let mut buf = bytes[..5].to_vec();
+        assert_eq!(take_utf8_from_bytes(&mut buf), "hello");
+        assert!(buf.is_empty());
+
+        // Add the rest (世 = E4 B8 96, 界 = E4 B8 8C)
+        buf.extend_from_slice(&bytes[5..]);
+        assert_eq!(take_utf8_from_bytes(&mut buf), "世界");
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn utf8_split_mid_sequence() {
+        // 世 is UTF-8 E4 B8 96 (3 bytes)
+        // Split after first byte
+        let mut buf = vec![0xE4];
+        let s = take_utf8_from_bytes(&mut buf);
+        assert_eq!(s, ""); // Nothing taken, incomplete sequence stays
+        assert_eq!(buf, vec![0xE4]);
+
+        // Add remaining bytes
+        buf.extend_from_slice(&[0xB8, 0x96]);
+        assert_eq!(take_utf8_from_bytes(&mut buf), "世");
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn utf8_invalid_sequence() {
+        // Invalid byte 0xFF in the middle
+        let mut buf = vec![b'a', 0xFF, b'b'];
+        assert_eq!(take_utf8_from_bytes(&mut buf), "a\u{FFFD}b");
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn utf8_split_at_every_offset() {
+        // Test splitting text at every possible byte offset
+        let text = "a\u{e9}\u{20ac}\u{1F600}z"; // a + é + € + 😀 + z
+        let bytes = text.as_bytes();
+
+        for cut in 0..=bytes.len() {
+            let mut buf = bytes[..cut].to_vec();
+            let mut got = take_utf8_from_bytes(&mut buf);
+            buf.extend_from_slice(&bytes[cut..]);
+            got.push_str(&take_utf8_from_bytes(&mut buf));
+            assert_eq!(got, text, "cut at {}", cut);
+            assert!(buf.is_empty());
+        }
+    }
+
+    // ========== Context window mapping tests ==========
+
+    #[test]
+    fn openai_context_window() {
+        assert_eq!(get_openai_context_length("gpt-4o"), 128000);
+        assert_eq!(get_openai_context_length("gpt-4o-mini"), 128000);
+        assert_eq!(get_openai_context_length("gpt-4-turbo"), 128000);
+        assert_eq!(get_openai_context_length("gpt-4-32k"), 32768);
+        assert_eq!(get_openai_context_length("gpt-4"), 8192);
+        assert_eq!(get_openai_context_length("gpt-3.5-turbo"), 16385);
+        assert_eq!(get_openai_context_length("gpt-3.5-turbo-16k"), 16385);
+        // Unknown model gets default
+        assert_eq!(get_openai_context_length("unknown-model"), 4096);
+        // Prefix matching
+        assert_eq!(get_openai_context_length("gpt-4o-2024-05-13"), 128000);
+    }
+
+    // ========== Build messages with context tests ==========
+
+    #[test]
+    fn messages_with_file_context() {
+        let messages = vec![ChatMessage {
+            role: "user".to_string(),
+            content: "Explain this".to_string(),
+        }];
+        let context = vec![AIContextItem {
+            kind: "file".to_string(),
+            path: Some("src/lib.rs".to_string()),
+            content: "fn main() {}".to_string(),
+            line_start: None,
+            line_end: None,
+        }];
+
+        let result = build_messages_with_context(messages, &context);
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].role, "system");
+        assert!(result[0].content.contains("src/lib.rs"));
+        assert!(result[0].content.contains("fn main()"));
+        assert_eq!(result[1].role, "user");
+    }
+
+    #[test]
+    fn messages_with_selection_context() {
+        let messages = vec![ChatMessage {
+            role: "user".to_string(),
+            content: "Fix this".to_string(),
+        }];
+        let context = vec![AIContextItem {
+            kind: "selection".to_string(),
+            path: Some("src/lib.rs".to_string()),
+            content: "let x = 1".to_string(),
+            line_start: Some(10),
+            line_end: Some(12),
+        }];
+
+        let result = build_messages_with_context(messages, &context);
+        assert_eq!(result[0].role, "system");
+        assert!(result[0].content.contains("lines 10-12"));
+    }
+
+    #[test]
+    fn messages_with_terminal_context() {
+        let messages = vec![ChatMessage {
+            role: "user".to_string(),
+            content: "Debug this".to_string(),
+        }];
+        let context = vec![AIContextItem {
+            kind: "terminal".to_string(),
+            path: None,
+            content: "error: missing semicolon".to_string(),
+            line_start: None,
+            line_end: None,
+        }];
+
+        let result = build_messages_with_context(messages, &context);
+        assert!(result[0].content.contains("Terminal output"));
+    }
+
+    #[test]
+    fn messages_without_context() {
+        let messages = vec![ChatMessage {
+            role: "user".to_string(),
+            content: "Hello".to_string(),
+        }];
+        let result = build_messages_with_context(messages.clone(), &[]);
+        assert_eq!(result, messages);
+    }
+
+    // ========== StreamState tests ==========
+
+    #[test]
+    fn stream_state_defaults() {
+        let state = StreamState::new();
+        assert!(!state.cancelled.load(Ordering::Relaxed));
+        assert!(!state.paused.load(Ordering::Relaxed));
+        assert_eq!(state.in_flight.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn stream_state_cancellation() {
+        let state = StreamState::new();
+        assert!(!state.cancelled.load(Ordering::Relaxed));
+        state.cancelled.store(true, Ordering::Relaxed);
+        assert!(state.cancelled.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn stream_state_backpressure() {
+        let state = StreamState::new();
+        state.in_flight.store(WINDOW_SIZE + 1, Ordering::Relaxed);
+        assert!(state.in_flight.load(Ordering::Relaxed) > WINDOW_SIZE);
+        state.paused.store(true, Ordering::Relaxed);
+        assert!(state.paused.load(Ordering::Relaxed));
+    }
 }
