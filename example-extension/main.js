@@ -1,63 +1,31 @@
 /**
- * Example Extension for TenCode
- * Demonstrates: commands, status bar items, snippets, event handling
+ * Example TenCode Extension
+ * Demonstrates the extension API and command registration
  */
-(function() {
-  'use strict';
 
-  function activate(context) {
-    // Register command: Show Current Time
-    const timeCmd = TenCode.registerCommand('exampleExtension.currentTime', () => {
-      const now = new Date();
-      const timeStr = now.toLocaleTimeString();
-      TenCode.showMessage(`Current time: ${timeStr}`, 'info');
-    }, { title: 'Show Current Time' });
-    context.subscriptions.push(timeCmd);
+// Extension activation - called when extension is loaded
+function activate(api) {
+  console.log('[example-extension] Activated');
 
-    // Register command: Insert Timestamp
-    const insertCmd = TenCode.registerCommand('exampleExtension.insertTimestamp', async () => {
-      const timestamp = new Date().toISOString();
-      await TenCode.insertText(timestamp);
-      TenCode.showMessage('Timestamp inserted!', 'info');
-    }, { title: 'Insert Timestamp' });
-    context.subscriptions.push(insertCmd);
+  // Register a simple command
+  api.registerCommand('example.hello', () => {
+    api.showNotice('Hello from Example Extension!', 'info');
+  });
 
-    // Register status bar item
-    const statusItem = TenCode.registerStatusBarItem({
-      id: 'exampleExtension.clock',
-      text: '🕐 ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-      tooltip: 'Current time (click to refresh)',
-      position: 'right',
-      onClick: () => {
-        TenCode.invokeHandler('statusBar:exampleExtension.clock:click');
-      }
-    });
-    context.subscriptions.push(statusItem);
+  // Register a command that shows current time
+  api.registerCommand('example.showTime', () => {
+    const now = new Date().toLocaleTimeString();
+    api.showNotice(`Current time: ${now}`, 'info');
+  });
 
-    // Update clock every minute
-    const clockInterval = setInterval(() => {
-      // Note: In a real extension, you'd update the status bar item text
-      // This is a simplified example
-    }, 60000);
-    context.subscriptions.push({ dispose: () => clearInterval(clockInterval) });
+  // Register a keybinding
+  api.registerKeybinding('example.hello', 'Ctrl+Shift+H');
+}
 
-    // Subscribe to buffer events
-    const openHandler = TenCode.onEvent('buffer:open', (data) => {
-      console.log(`[example-extension] Buffer opened: ${data.path}`);
-    });
-    context.subscriptions.push(openHandler);
+// Extension deactivation - called when extension is unloaded
+function deactivate() {
+  console.log('[example-extension] Deactivated');
+}
 
-    const saveHandler = TenCode.onEvent('buffer:save', (data) => {
-      console.log(`[example-extension] Buffer saved: ${data.path}`);
-    });
-    context.subscriptions.push(saveHandler);
-
-    console.log('[example-extension] Activated!');
-  }
-
-  function deactivate() {
-    console.log('[example-extension] Deactivated');
-  }
-
-  return { activate, deactivate };
-})();
+// Export the extension interface
+module.exports = { activate, deactivate };
