@@ -27,6 +27,8 @@ rfd = "0.15"
 trash = "5.3"
 portable-pty = "0.9"
 notify = { version = "9.0", default-features = false, features = ["macos_fsevent"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+tauri-plugin-dialog = "2.2"
 
 # Group/session signals for the terminal (already in the lockfile via portable-pty).
 [target.'cfg(unix)'.dependencies]

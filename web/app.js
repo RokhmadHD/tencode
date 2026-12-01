@@ -1134,20 +1134,68 @@ function registerExtensionEventHandler(type, handler) {
   return { dispose: () => extEventHandlers.get(type)?.delete(handler) };
 }
 
+async function installExtensionFromZip() {
+  if (!TAURI) { showNotice('Extension install requires Tauri'); return; }
+  const { invoke } = TAURI.core;
+  try {
+    const zipPath = await invoke('plugin:dialog|open', {
+      options: {
+        title: 'Install Extension',
+        filters: [{ name: 'ZIP', extensions: ['zip'] }],
+        multiple: false,
+      },
+    });
+    if (!zipPath) return;
+    const result = await window.ExtensionSystem?.installExtension(zipPath);
+    if (result?.success) {
+      showNotice(`Extension "${result.name}" installed`);
+      renderExtensionsPanel();
+    } else {
+      showNotice(result?.error || 'Installation failed');
+    }
+  } catch (e) {
+    showNotice(typeof e === 'string' ? e : e?.message || 'Installation failed');
+  }
+}
+
+async function uninstallExtension(name) {
+  if (!TAURI) return;
+  if (!window.confirm(`Uninstall extension "${name}"?`)) return;
+  try {
+    const result = await window.ExtensionSystem?.uninstallExtension(name);
+    if (result?.success) {
+      showNotice(`Extension "${name}" uninstalled`);
+      renderExtensionsPanel();
+    } else {
+      showNotice(result?.error || 'Uninstall failed');
+    }
+  } catch (e) {
+    showNotice(typeof e === 'string' ? e : e?.message || 'Uninstall failed');
+  }
+}
+
 function renderExtensionsPanel() {
   const list = $('.ext-list');
   if (!list) return;
   list.textContent = '';
+  
+  // Install button at top
+  const installBtn = el('<button type="button" class="btn btn-ghost ext-install-btn" title="Install from ZIP"><svg class="icon"><use href="#i-plus"/></svg>Install from ZIP</button>');
+  installBtn.addEventListener('click', installExtensionFromZip);
+  list.appendChild(installBtn);
+  
   const ext = window.ExtensionSystem;
   if (!ext || !ext.extensions || ext.extensions.size === 0) {
     list.appendChild(el('<div class="ext-empty">No extensions installed</div>'));
     return;
   }
   for (const [id, info] of ext.extensions) {
-    const row = el(`<div class="ext-row"><span class="ext-name"></span><span class="ext-ver"></span><span class="ext-state"></span></div>`);
+    const row = el(`<div class="ext-row"><span class="ext-ic"><svg class="icon"><use href="#i-blocks"/></svg></span><span class="ext-col"><span class="ext-name"></span><span class="ext-meta"></span></span><button type="button" class="ext-uninstall" title="Uninstall"><svg class="icon"><use href="#i-trash"/></svg></button></div>`);
     row.querySelector('.ext-name').textContent = info.name || id;
-    row.querySelector('.ext-ver').textContent = info.version || '';
-    row.querySelector('.ext-state').textContent = info.state || 'inactive';
+    const version = info.manifest?.version || '';
+    const state = info.state || 'inactive';
+    row.querySelector('.ext-meta').textContent = version ? `${version} · ${state}` : state;
+    row.querySelector('.ext-uninstall').addEventListener('click', (e) => { e.stopPropagation(); uninstallExtension(info.name || id); });
     list.appendChild(row);
   }
 }

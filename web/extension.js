@@ -400,6 +400,40 @@ window.addEventListener('message', function(e) {
     }
   }
 
+  async function installExtension(zipPath) {
+    if (!TAURI) return { success: false, error: 'Not in Tauri' };
+    const { invoke } = TAURI.core;
+    try {
+      const result = await invoke('install_extension', { zipPath });
+      if (result.success) {
+        await loadExtension(result.name);
+      }
+      return result;
+    } catch (e) {
+      return { success: false, error: typeof e === 'string' ? e : e?.message || String(e) };
+    }
+  }
+
+  async function uninstallExtension(name) {
+    if (!TAURI) return { success: false, error: 'Not in Tauri' };
+    const { invoke } = TAURI.core;
+    try {
+      const result = await invoke('uninstall_extension', { name });
+      if (result.success) {
+        extensions.delete(name);
+      }
+      return result;
+    } catch (e) {
+      return { success: false, error: typeof e === 'string' ? e : e?.message || String(e) };
+    }
+  }
+
+  async function refresh() {
+    if (!TAURI) return;
+    extensions.clear();
+    await loadAll();
+  }
+
   return {
     loadAll,
     loadExtension,
@@ -411,6 +445,9 @@ window.addEventListener('message', function(e) {
     statusItems,
     validateManifest,
     invokeHandler,
+    installExtension,
+    uninstallExtension,
+    refresh,
     _createSandbox: createSandbox,
     _sendToSandbox: sendToSandbox,
   };
