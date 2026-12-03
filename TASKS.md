@@ -300,6 +300,67 @@ Bukan dalam 13–20 (kandidat pasca-rilis): LSP (diagnostic/hover/go-def), debug
 
 ---
 
+## Fase AI Sidebar — AI assistant integration
+
+**Status:** Phase 4 complete. Phases 5-6 pending.
+
+### Phase 1: Config, Session, UI Shell ✅
+- [x] AI config module (`src-tauri/src/ai_config.rs`) with secure API key storage (0600 permissions)
+- [x] AI session persistence (`src-tauri/src/ai_session.rs`) with ID validation
+- [x] Right sidebar UI shell (`web/ai.js`) with toggle button in rail
+- [x] Tauri commands: `ai_config_get/set`, `ai_session_list/load/save/delete`
+- [x] Browser fallback (all functions return early if TAURI is null)
+
+### Phase 2: Streaming Chat ✅
+- [x] Streaming HTTP client (`src-tauri/src/ai_chat.rs`) for Ollama (NDJSON) and OpenAI (SSE)
+- [x] Chat UI with message bubbles, input area, send button
+- [x] Backpressure handling (ack after write, 512 KiB window)
+- [x] UTF-8 carry for partial multibyte sequences
+- [x] Tauri commands: `ai_chat_send/cancel`, `ai_models_list`, `ai_model_get_context`
+- [x] Event: `ai://chunk`, `ai://done`, `ai://error`
+
+### Phase 3: Context Picker & Token Counter ✅
+- [x] Context picker UI (file tree with checkboxes, token count display)
+- [x] Token estimation (~4 chars/token) without tiktoken dependency
+- [x] Context file read command `ai_context_read_file`
+- [x] Token count command `ai_count_tokens`
+- [x] Context state management (add/remove files, clear all)
+
+### Phase 4: MCP Integration ✅
+- [x] MCP server lifecycle (`src-tauri/src/ai_mcp.rs`) with stdio JSON-RPC
+- [x] Process spawning via `std::process::Command` (no new crates)
+- [x] Initialize handshake and tools/list discovery
+- [x] Tool approval modal (Escape=deny, focus deny button)
+- [x] Tool calls detection in streaming (Ollama + OpenAI formats)
+- [x] Event: `ai://tool` (approval request), `ai://mcp-failed` (server failure)
+- [x] Tauri commands: `ai_mcp_start`, `ai_mcp_stop`, `ai_mcp_list_tools`, `ai_mcp_tool_respond`
+- [x] MCP servers start when AI panel opens
+- [x] Backend shuts down MCP on app exit (RunEvent::Exit hook)
+- [x] Stub server for testing (`tools/mcp-stub-server.js`)
+- [x] Permissions: `src-tauri/permissions/ai.toml`
+
+### Phase 5: Editor Integration (pending)
+- [ ] "Explain selection" action in editor context menu
+- [ ] "Refactor selection" action with diff preview
+- [ ] "Fix this" action for diagnostics
+- [ ] Selection → context auto-add
+- [ ] Streaming response insert at cursor
+
+### Phase 6: Polish (pending)
+- [ ] Auto-compact context when approaching token limit
+- [ ] Markdown rendering in chat bubbles
+- [ ] Code block syntax highlighting
+- [ ] Copy code button
+- [ ] Chat history search
+
+### Verification
+- Rust tests: 105 pass
+- JS tests: all pass
+- `cargo check`: clean
+- Commits: 5664803, 7e2ee0a, 50e5ef2
+
+---
+
 ## Fase 16 — Navigasi simbol
 
 - [x] **16.0 Stage 0 — Symbol extraction core** — `web/lang.js`: fungsi `Lang.symbols(text, langId)` dan parser regex untuk Rust, JS/TS, Python, Go, Markdown. `tools/symboltest.js` 19 cek lulus. Semua tool tests hijau (langtest: 42, completetest: 192, splittest: 39, synctest: 5, rendertest: 926381).
