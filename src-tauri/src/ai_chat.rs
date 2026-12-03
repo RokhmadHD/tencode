@@ -96,6 +96,38 @@ fn check_paused(request_id: &str) -> (bool, bool) {
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
+}
+
+impl ChatMessage {
+    /// Create a simple message without tool calls.
+    pub fn simple(role: &str, content: &str) -> Self {
+        Self {
+            role: role.to_string(),
+            content: content.to_string(),
+            tool_calls: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCall {
+    pub id: String,
+    #[serde(rename = "type", default = "default_tool_type")]
+    pub tool_type: String,
+    pub function: ToolFunction,
+}
+
+fn default_tool_type() -> String { "function".to_string() }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolFunction {
+    pub name: String,
+    #[serde(default)]
+    pub arguments: String, // JSON string, needs parsing
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,6 +178,21 @@ struct OllamaMessage {
     #[allow(dead_code)]
     role: String,
     content: String,
+    #[serde(default)]
+    tool_calls: Vec<OllamaToolCall>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaToolCall {
+    #[serde(default)]
+    id: String,
+    function: OllamaToolFunction,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaToolFunction {
+    name: String,
+    arguments: serde_json::Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -244,6 +291,28 @@ pub async fn chat_ollama_stream(
             match serde_json::from_str::<OllamaChatResponse>(&line) {
                 Ok(resp) => {
                     if let Some(msg) = resp.message {
+                        // Check for tool calls
+                        if !msg.tool_calls.is_empty() {
+                            // Convert Ollama tool calls to common format
+                            let tool_calls: Vec<crate::ai_mcp::ToolCall> = msg.tool_calls.iter().map(|tc| {
+                                crate::ai_mcp::ToolCall {
+                                    id: if tc.id.is_empty() {
+                                        format!("tc-{}", uuid::Uuid::new_v4())
+                                    } else {
+                                        tc.id.clone()
+                                    },
+                                    name: tc.function.name.clone(),
+                                    arguments: tc.function.arguments.clone(),
+                                }
+                            }).collect();
+                            
+                            // Handle tool calls - emit event and wait for approval
+                            if let Err(e) = handle_tool_calls(&app, &request_id, tool_calls).await {
+                                let _ = app.emit("ai://error", serde_json::json!({ "id": request_id, "message": e }));
+                            }
+                            continue;
+                        }
+                        
                         let delta = msg.content;
                         if !delta.is_empty() {
                             // Update in_flight
@@ -365,6 +434,34 @@ struct OpenAIChoice {
 struct OpenAIDelta {
     #[serde(default)]
     content: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<OpenAIToolCallDelta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAIToolCallDelta {
+    #[serde(default)]
+    index: usize,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    function: Option<OpenAIToolFunctionDelta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAIToolFunctionDelta {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Option<String>,
+}
+
+/// Accumulated tool call state for OpenAI streaming.
+#[derive(Default)]
+struct AccumulatedToolCall {
+    id: String,
+    name: String,
+    arguments: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -432,6 +529,9 @@ pub async fn chat_openai_stream(
     let mut stream = response.bytes_stream();
     let mut byte_buf: Vec<u8> = Vec::new(); // Byte buffer for UTF-8 safety
     let mut line_buf = String::new();
+    
+    // Accumulate tool calls by index
+    let mut accumulated_tool_calls: std::collections::HashMap<usize, AccumulatedToolCall> = std::collections::HashMap::new();
 
     while let Some(chunk) = stream.next().await {
         // Check cancellation and backpressure pause
@@ -473,6 +573,7 @@ pub async fn chat_openai_stream(
                 match serde_json::from_str::<OpenAIChatChunk>(data) {
                     Ok(chunk) => {
                         if let Some(choice) = chunk.choices.first() {
+                            // Handle content
                             if let Some(content) = &choice.delta.content {
                                 // Update in_flight
                                 {
@@ -485,6 +586,53 @@ pub async fn chat_openai_stream(
                                     }
                                 }
                                 let _ = app.emit("ai://chunk", serde_json::json!({ "id": request_id, "delta": content }));
+                            }
+                            
+                            // Handle tool calls (streamed incrementally)
+                            for tc_delta in &choice.delta.tool_calls {
+                                let idx = tc_delta.index;
+                                
+                                // Get or create entry for this index
+                                let entry = accumulated_tool_calls.entry(idx).or_insert_with(AccumulatedToolCall::default);
+                                
+                                // Accumulate id, name, and arguments
+                                if let Some(id) = &tc_delta.id {
+                                    entry.id = id.clone();
+                                }
+                                if let Some(func) = &tc_delta.function {
+                                    if let Some(name) = &func.name {
+                                        entry.name = name.clone();
+                                    }
+                                    if let Some(args) = &func.arguments {
+                                        entry.arguments.push_str(args);
+                                    }
+                                }
+                            }
+                            
+                            // Check if we have complete tool calls (finish_reason indicates completion)
+                            if choice.finish_reason.as_deref() == Some("tool_calls") || 
+                               choice.finish_reason.as_deref() == Some("stop") {
+                                // Process accumulated tool calls
+                                for (_idx, accumulated) in accumulated_tool_calls.drain() {
+                                    // Parse arguments JSON
+                                    let args: serde_json::Value = serde_json::from_str(&accumulated.arguments)
+                                        .unwrap_or(serde_json::json!({}));
+                                    
+                                    let tc = crate::ai_mcp::ToolCall {
+                                        id: if accumulated.id.is_empty() {
+                                            format!("tc-{}", uuid::Uuid::new_v4())
+                                        } else {
+                                            accumulated.id
+                                        },
+                                        name: accumulated.name,
+                                        arguments: args,
+                                    };
+                                    
+                                    // Handle tool call
+                                    if let Err(e) = handle_tool_calls(&app, &request_id, vec![tc]).await {
+                                        let _ = app.emit("ai://error", serde_json::json!({ "id": request_id, "message": e }));
+                                    }
+                                }
                             }
                         }
                     }
@@ -540,6 +688,63 @@ pub fn get_openai_context_length(model: &str) -> u32 {
         .unwrap_or(4096)
 }
 
+/// Handle tool calls by emitting event and waiting for approval.
+async fn handle_tool_calls(
+    app: &AppHandle,
+    request_id: &str,
+    tool_calls: Vec<crate::ai_mcp::ToolCall>,
+) -> Result<(), String> {
+    use crate::ai_mcp::{MCP_MANAGER, ToolApprovalResponse};
+    use std::sync::mpsc;
+    
+    for tc in tool_calls {
+        let tc_id = tc.id.clone();
+        
+        // Create response channel
+        let (tx, rx) = mpsc::channel::<ToolApprovalResponse>();
+        
+        // Create pending tool call in manager
+        {
+            let mut manager = MCP_MANAGER.lock().map_err(|e| e.to_string())?;
+            manager.create_pending_tool_call(request_id.to_string(), tc.clone(), tx)?;
+        }
+        
+        // Emit event to frontend
+        let _ = app.emit("ai://tool", serde_json::json!({
+            "id": tc_id,
+            "requestId": request_id,
+            "server": "mcp", // Will be determined by tool name
+            "name": tc.name,
+            "args": tc.arguments,
+        }));
+        
+        // Wait for response (blocking on this thread, but async runtime continues)
+        let response = rx.recv().map_err(|_| "Tool approval channel closed".to_string())?;
+        
+        if !response.approved {
+            return Err(response.error.unwrap_or_else(|| "Tool call denied".to_string()));
+        }
+        
+        // Tool was executed - emit result as a chunk
+        if let Some(result) = response.result {
+            let _ = app.emit("ai://tool-result", serde_json::json!({
+                "id": request_id,
+                "toolCallId": tc_id,
+                "result": result,
+            }));
+        } else if let Some(error) = response.error {
+            // Tool execution failed
+            let _ = app.emit("ai://tool-result", serde_json::json!({
+                "id": request_id,
+                "toolCallId": tc_id,
+                "error": error,
+            }));
+        }
+    }
+    
+    Ok(())
+}
+
 /// Build messages with context prefix.
 pub fn build_messages_with_context(
     messages: Vec<ChatMessage>,
@@ -577,6 +782,7 @@ pub fn build_messages_with_context(
         full_messages.push(ChatMessage {
             role: "system".to_string(),
             content: context_text,
+            tool_calls: None,
         });
     }
 
@@ -680,6 +886,7 @@ mod tests {
         let messages = vec![ChatMessage {
             role: "user".to_string(),
             content: "Explain this".to_string(),
+            tool_calls: None,
         }];
         let context = vec![AIContextItem {
             kind: "file".to_string(),
@@ -702,6 +909,7 @@ mod tests {
         let messages = vec![ChatMessage {
             role: "user".to_string(),
             content: "Fix this".to_string(),
+            tool_calls: None,
         }];
         let context = vec![AIContextItem {
             kind: "selection".to_string(),
@@ -721,6 +929,7 @@ mod tests {
         let messages = vec![ChatMessage {
             role: "user".to_string(),
             content: "Debug this".to_string(),
+            tool_calls: None,
         }];
         let context = vec![AIContextItem {
             kind: "terminal".to_string(),
@@ -739,6 +948,7 @@ mod tests {
         let messages = vec![ChatMessage {
             role: "user".to_string(),
             content: "Hello".to_string(),
+            tool_calls: None,
         }];
         let result = build_messages_with_context(messages.clone(), &[]);
         assert_eq!(result, messages);

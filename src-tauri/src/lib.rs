@@ -386,7 +386,7 @@ fn ai_mcp_stop() -> Result<(), String> {
 /// List all available MCP tools.
 #[tauri::command]
 fn ai_mcp_list_tools() -> Result<Vec<MCPToolInfo>, String> {
-    let manager = MCP_MANAGER.lock().map_err(|e| e.to_string())?;
+    let mut manager = MCP_MANAGER.lock().map_err(|e| e.to_string())?;
     Ok(manager.list_tools())
 }
 
@@ -397,20 +397,7 @@ fn ai_mcp_tool_respond(
     approved: bool,
 ) -> Result<(), String> {
     let mut manager = MCP_MANAGER.lock().map_err(|e| e.to_string())?;
-    
-    if let Some(pending) = manager.respond_approval(&request_id, approved) {
-        // If approved, execute the tool
-        if approved {
-            let result = manager.call_tool(&pending.server, &pending.tool_name, pending.args.clone());
-            // Result is sent through the approval channel, which the streaming task is waiting on
-            // For now, we just log it
-            if let Err(e) = result {
-                eprintln!("MCP tool call failed: {}", e);
-            }
-        }
-    }
-    
-    Ok(())
+    manager.handle_approval_response(&request_id, approved)
 }
 
 /// Execute a tool call directly (internal use, after approval).

@@ -25,6 +25,33 @@ lazy_static::lazy_static! {
     static ref REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 }
 
+// ==================== Tool Call Types ====================
+
+/// Tool call from AI response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: serde_json::Value,
+}
+
+/// Pending tool call awaiting user approval.
+#[derive(Debug)]
+pub struct PendingApproval {
+    pub request_id: String,
+    pub tool_call: ToolCall,
+    pub server: String,
+    pub response_tx: std::sync::mpsc::Sender<ToolApprovalResponse>,
+}
+
+/// Response to a tool approval request.
+#[derive(Debug)]
+pub struct ToolApprovalResponse {
+    pub approved: bool,
+    pub result: Option<serde_json::Value>,
+    pub error: Option<String>,
+}
+
 // ==================== Config ====================
 
 /// MCP server configuration from mcp.json.
@@ -396,6 +423,8 @@ pub struct PendingToolCall {
     pub tool_name: String,
     pub args: serde_json::Value,
     pub request_id: String,
+    /// Channel to send the result back to the streaming task.
+    pub response_tx: Option<std::sync::mpsc::Sender<ToolApprovalResponse>>,
 }
 
 /// MCP server manager.
@@ -403,6 +432,8 @@ pub struct MCPManager {
     servers: HashMap<String, MCPServer>,
     pending_approvals: HashMap<String, PendingToolCall>,
     started: bool,
+    /// Map tool name to server name for quick lookup.
+    tool_to_server: HashMap<String, String>,
 }
 
 impl MCPManager {
@@ -411,6 +442,7 @@ impl MCPManager {
             servers: HashMap::new(),
             pending_approvals: HashMap::new(),
             started: false,
+            tool_to_server: HashMap::new(),
         }
     }
     
@@ -504,7 +536,14 @@ impl MCPManager {
     }
     
     /// List all available tools from all servers.
-    pub fn list_tools(&self) -> Vec<MCPToolInfo> {
+    pub fn list_tools(&mut self) -> Vec<MCPToolInfo> {
+        // Rebuild tool_to_server map
+        self.tool_to_server.clear();
+        for (server_name, server) in &self.servers {
+            for tool in &server.tools {
+                self.tool_to_server.insert(tool.name.clone(), server_name.clone());
+            }
+        }
         self.servers.values().flat_map(|s| s.tools.clone()).collect()
     }
     
@@ -517,7 +556,6 @@ impl MCPManager {
     }
     
     /// Add a pending approval.
-    #[allow(dead_code)]
     pub fn add_pending_approval(&mut self, request_id: String, pending: PendingToolCall) {
         self.pending_approvals.insert(request_id, pending);
     }
@@ -525,6 +563,69 @@ impl MCPManager {
     /// Respond to a pending approval.
     pub fn respond_approval(&mut self, request_id: &str, _approved: bool) -> Option<PendingToolCall> {
         self.pending_approvals.remove(request_id)
+    }
+    
+    /// Find which server provides a tool.
+    pub fn find_tool_server(&self, tool_name: &str) -> Option<&str> {
+        self.tool_to_server.get(tool_name).map(String::as_str)
+    }
+    
+    /// Create a pending tool call with response channel.
+    pub fn create_pending_tool_call(
+        &mut self,
+        request_id: String,
+        tool_call: ToolCall,
+        response_tx: std::sync::mpsc::Sender<ToolApprovalResponse>,
+    ) -> Result<(), String> {
+        let server_name = self.find_tool_server(&tool_call.name)
+            .ok_or_else(|| format!("Tool '{}' not found in any MCP server", tool_call.name))?
+            .to_string();
+        
+        let pending = PendingToolCall {
+            server: server_name,
+            tool_name: tool_call.name.clone(),
+            args: tool_call.arguments.clone(),
+            request_id: request_id.clone(),
+            response_tx: Some(response_tx),
+        };
+        
+        self.pending_approvals.insert(request_id, pending);
+        Ok(())
+    }
+    
+    /// Handle approval response from frontend.
+    pub fn handle_approval_response(&mut self, request_id: &str, approved: bool) -> Result<(), String> {
+        let pending = self.pending_approvals.remove(request_id)
+            .ok_or_else(|| format!("No pending approval for request '{}'", request_id))?;
+        
+        if let Some(tx) = pending.response_tx {
+            if approved {
+                // Execute the tool
+                let result = self.call_tool(&pending.server, &pending.tool_name, pending.args);
+                let response = match result {
+                    Ok(value) => ToolApprovalResponse {
+                        approved: true,
+                        result: Some(value),
+                        error: None,
+                    },
+                    Err(e) => ToolApprovalResponse {
+                        approved: true,
+                        result: None,
+                        error: Some(e),
+                    },
+                };
+                let _ = tx.send(response);
+            } else {
+                // Denied
+                let _ = tx.send(ToolApprovalResponse {
+                    approved: false,
+                    result: None,
+                    error: Some("Tool call denied by user".to_string()),
+                });
+            }
+        }
+        
+        Ok(())
     }
     
     /// Check if a server is running.
@@ -615,6 +716,7 @@ mod tests {
         let manager = MCPManager::new();
         assert!(!manager.started);
         assert!(manager.servers.is_empty());
+        assert!(manager.tool_to_server.is_empty());
     }
 
     #[test]
