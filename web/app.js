@@ -57,6 +57,7 @@ const state = {
   navHistory: [],       // [{path, line, col}] navigation history stack
   navIndex: -1,         // current position in navHistory
   tabMRU: [],           // paths in MRU (most recently used) order
+  contextPaths: new Set(), // paths selected for AI context (Ctrl+Click on tree)
 };
 
 const html = document.documentElement;
@@ -340,7 +341,24 @@ function wireFolder(n) {
 }
 
 function wireFile(n) {
-  n.addEventListener('click', () => {
+  n.addEventListener('click', (e) => {
+    // Ctrl+Click: toggle context selection for AI
+    if (e.ctrlKey || e.metaKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!TAURI || !n.dataset.path) return;
+      const path = n.dataset.path;
+      if (state.contextPaths.has(path)) {
+        state.contextPaths.delete(path);
+        n.classList.remove('ctx-sel');
+      } else {
+        state.contextPaths.add(path);
+        n.classList.add('ctx-sel');
+      }
+      return;
+    }
+    
+    // Normal click: open file
     if (TAURI) {
       if (!n.dataset.path) return;
       setSel(n.dataset.path);
@@ -914,6 +932,17 @@ const FILE_ACTIONS = {
   copyPath: () => copyPath(false),
   copyRelPath: () => copyPath(true),
   reveal: revealPath,
+  aiAddContext: () => {
+    const path = state.selPath;
+    if (path && !state.contextPaths.has(path)) {
+      state.contextPaths.add(path);
+      // Add to AI sidebar context
+      window.AISidebar?.addFileContext(path);
+      // Update visual
+      const node = nodeByPath(path);
+      if (node) node.classList.add('ctx-sel');
+    }
+  },
 };
 
 /* ---- context menu ---- */
@@ -929,6 +958,7 @@ const MENU_ITEMS = [
   { sep: true },
   { act: 'copyPath', label: 'Copy Path' },
   { act: 'copyRelPath', label: 'Copy Relative Path' },
+  { act: 'aiAddContext', label: 'Add to AI Context', item: true },
   { sep: true },
   { act: 'reveal', label: 'Reveal in File Manager' },
 ];

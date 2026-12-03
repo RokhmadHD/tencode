@@ -1469,6 +1469,25 @@ html[data-platform="mac"] .linux-controls { display: none; }
   from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }
 }
+/* AI token count warning states */
+.ai-token-count.warn {
+  color: var(--warning);
+}
+.ai-token-count.error {
+  color: var(--error);
+}
+.ai-token-count.compact-notice::after {
+  content: " — consider compacting";
+  color: var(--warning);
+}
+/* AI context selection in tree */
+.node.ctx-sel {
+  background: var(--accent-soft);
+  color: var(--text);
+}
+.node.ctx-sel .ficon {
+  color: var(--accent);
+}
 /* AI error */
 .ai-error {
   display: flex;

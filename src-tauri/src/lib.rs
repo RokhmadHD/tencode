@@ -315,6 +315,40 @@ async fn ai_model_get_context(
     }
 }
 
+/* ------------------------------------------------------------ AI context commands */
+
+/// Maximum file size to read for AI context (100 KB).
+const AI_CONTEXT_MAX_FILE_SIZE: u64 = 100 * 1024;
+
+/// Simple token counter: ceil(len/4). No tokenizer dependency.
+#[tauri::command]
+fn ai_count_tokens(text: String) -> Result<u32, String> {
+    let len = text.len();
+    Ok(((len + 3) / 4) as u32)
+}
+
+/// Read a file for AI context with workspace root confinement and size limit.
+/// Returns file content or error.
+#[tauri::command]
+async fn ai_context_read_file(
+    state: State<'_, WorkspaceRoot>,
+    path: String,
+) -> Result<String, String> {
+    let root = state_root(&state)?;
+    // Resolve and confine to workspace root
+    let resolved = resolve_entry(&root, &path, false)?;
+    
+    // Check file size
+    let metadata = fs::metadata(&resolved).map_err(|e| e.to_string())?;
+    if metadata.len() > AI_CONTEXT_MAX_FILE_SIZE {
+        return Err("File exceeds 100 KB limit".to_string());
+    }
+    
+    // Read file content
+    let content = fs::read_to_string(&resolved).map_err(|e| e.to_string())?;
+    Ok(content)
+}
+
 pub fn run() {
     let app = tauri::Builder::default()
         .manage(WorkspaceRoot(Mutex::new(None)))
@@ -389,6 +423,8 @@ pub fn run() {
             ai_chunk_ack,
             ai_models_list,
             ai_model_get_context,
+            ai_count_tokens,
+            ai_context_read_file,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tencode");

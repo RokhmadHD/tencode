@@ -159,6 +159,13 @@
   async function sendMessage(content) {
     if (!TAURI || state.isStreaming || !content.trim()) return;
 
+    // Check token limit before sending
+    const shouldBlock = checkAndCompact();
+    if (shouldBlock) {
+      showError('Context exceeds 80% of token limit. Remove some context items.');
+      return;
+    }
+
     // Add user message
     const userMsg = {
       role: 'user',
@@ -289,7 +296,7 @@
   // ==================== Context ====================
   function addContext(item) {
     state.context.push(item);
-    state.tokenCount += estimateTokens(item.content);
+    state.tokenCount += estimateTokens(item.content || '');
     renderContext();
     updateTokenCount();
   }
@@ -297,7 +304,7 @@
   function removeContext(index) {
     const item = state.context[index];
     if (item) {
-      state.tokenCount -= estimateTokens(item.content);
+      state.tokenCount -= estimateTokens(item.content || '');
     }
     state.context.splice(index, 1);
     renderContext();
@@ -308,6 +315,87 @@
     state.context = [];
     renderContext();
     updateTokenCount();
+  }
+
+  // ==================== Context Picker ====================
+  async function addFileContext(path) {
+    if (!TAURI) return;
+    try {
+      const content = await invoke('ai_context_read_file', { path });
+      const name = path.split('/').pop();
+      addContext({ kind: 'file', path, content });
+    } catch (e) {
+      console.error('Failed to add file context:', e);
+      showError(e);
+    }
+  }
+
+  function addSelectionContext() {
+    // Get selection from editor
+    const selection = window.Engine?.getSelection?.();
+    if (!selection || !selection.text) {
+      showError('No selection available');
+      return;
+    }
+    const path = window.Engine?.getCurrentFile?.() || 'selection';
+    const lineStart = selection.startLine || 1;
+    const lineEnd = selection.endLine || 1;
+    addContext({
+      kind: 'selection',
+      path: path + `:${lineStart}-${lineEnd}`,
+      content: selection.text,
+      lineStart,
+      lineEnd,
+    });
+  }
+
+  function addTerminalContext(maxLines = 500) {
+    // Get terminal buffer from TermPanel
+    const buffer = window.TermPanel?.getBuffer?.(maxLines);
+    if (!buffer) {
+      showError('No terminal content available');
+      return;
+    }
+    addContext({ kind: 'terminal', content: buffer });
+  }
+
+  // ==================== Token Count ====================
+  function updateTokenCount() {
+    const el = document.getElementById('ai-tokens');
+    if (!el) return;
+
+    const limit = state.activeSession?.contextWindow || state.contextWindow || 4096;
+    const count = state.tokenCount;
+    const percent = Math.round((count / limit) * 100);
+
+    // Build display text
+    el.textContent = `~${count} / ${limit} (${percent}%)`;
+
+    // Update warning/error classes
+    const container = el.closest('.ai-token-count');
+    if (container) {
+      container.classList.remove('warn', 'error');
+      if (percent >= 80) {
+        container.classList.add('error');
+      } else if (percent >= 65) {
+        container.classList.add('warn');
+      }
+    }
+  }
+
+  function checkAndCompact() {
+    const limit = state.activeSession?.contextWindow || state.contextWindow || 4096;
+    const percent = Math.round((state.tokenCount / limit) * 100);
+    
+    if (percent >= 65) {
+      // Show compact notice
+      const container = document.querySelector('.ai-token-count');
+      if (container) {
+        container.classList.add('compact-notice');
+      }
+      // Future: if config.autoCompact, run compactContext()
+    }
+    return percent >= 80; // Return true if we should block sending
   }
 
   // ==================== UI Rendering ====================
@@ -393,13 +481,6 @@
     // Already rendered in HTML, just update state
     updateTokenCount();
     updateSendButton();
-  }
-
-  function updateTokenCount() {
-    const el = document.getElementById('ai-tokens');
-    if (el) {
-      el.textContent = `${state.tokenCount} / ${state.contextWindow}`;
-    }
   }
 
   function updateSendButton() {
@@ -573,6 +654,11 @@
     addContext,
     removeContext,
     clearContext,
+    addFileContext,
+    addSelectionContext,
+    addTerminalContext,
+    updateTokenCount,
+    checkAndCompact,
     getState: () => state,
   };
 

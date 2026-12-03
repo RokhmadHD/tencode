@@ -494,6 +494,24 @@
     hasFocus() { return !!tterm && tterm.contains(document.activeElement); },
     owns(e) { return !!(e && e.target && e.target.closest && e.target.closest('.tterm')); },
     passThrough(e) { return passThrough(e, opts && opts.zoomDir); },
+    // context capture for AI sidebar
+    getSelection() {
+      const s = active();
+      if (!s || s.exited) return null;
+      return s.term.getSelection() || null;
+    },
+    getBuffer(maxLines = 500) {
+      const s = active();
+      if (!s || s.exited) return null;
+      // xterm.js doesn't expose full buffer directly; return active line + selection
+      const sel = s.term.getSelection();
+      if (sel) return sel;
+      // Return current line as fallback
+      const buffer = s.term.buffer.active;
+      const lineY = buffer.baseY + buffer.cursorY;
+      const line = buffer.getLine(lineY);
+      return line ? line.translateToString(true) : '';
+    },
     _t: { labelIndex, passThrough, ownAction, buildTheme, takeBatch, chunkInput },
   });
   window.TermPanel = api;
