@@ -10,6 +10,7 @@ use tauri::State;
 mod ai_config;
 mod ai_session;
 mod ai_chat;
+mod ai_mcp;
 mod git_util;
 mod search_util;
 mod term_util;
@@ -349,6 +350,80 @@ async fn ai_context_read_file(
     Ok(content)
 }
 
+/* ------------------------------------------------------------ MCP commands */
+
+use ai_mcp::{MCPManager, MCPToolInfo, MCP_MANAGER};
+
+/// Start all enabled MCP servers.
+#[tauri::command]
+async fn ai_mcp_start(
+    state: State<'_, WorkspaceRoot>,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    let root = state_root(&state)?;
+    let mut manager = MCP_MANAGER.lock().map_err(|e| e.to_string())?;
+    
+    if let Err(e) = manager.start_all(&root) {
+        // Emit failure event
+        let _ = app.emit("ai://mcp-failed", serde_json::json!({
+            "server": "unknown",
+            "error": e.clone()
+        }));
+        return Err(e);
+    }
+    
+    Ok(())
+}
+
+/// Stop all MCP servers gracefully.
+#[tauri::command]
+fn ai_mcp_stop() -> Result<(), String> {
+    let mut manager = MCP_MANAGER.lock().map_err(|e| e.to_string())?;
+    manager.stop_all();
+    Ok(())
+}
+
+/// List all available MCP tools.
+#[tauri::command]
+fn ai_mcp_list_tools() -> Result<Vec<MCPToolInfo>, String> {
+    let manager = MCP_MANAGER.lock().map_err(|e| e.to_string())?;
+    Ok(manager.list_tools())
+}
+
+/// Respond to a pending tool call approval.
+#[tauri::command]
+fn ai_mcp_tool_respond(
+    request_id: String,
+    approved: bool,
+) -> Result<(), String> {
+    let mut manager = MCP_MANAGER.lock().map_err(|e| e.to_string())?;
+    
+    if let Some(pending) = manager.respond_approval(&request_id, approved) {
+        // If approved, execute the tool
+        if approved {
+            let result = manager.call_tool(&pending.server, &pending.tool_name, pending.args.clone());
+            // Result is sent through the approval channel, which the streaming task is waiting on
+            // For now, we just log it
+            if let Err(e) = result {
+                eprintln!("MCP tool call failed: {}", e);
+            }
+        }
+    }
+    
+    Ok(())
+}
+
+/// Execute a tool call directly (internal use, after approval).
+#[tauri::command]
+fn ai_mcp_call_tool(
+    server: String,
+    name: String,
+    args: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let mut manager = MCP_MANAGER.lock().map_err(|e| e.to_string())?;
+    manager.call_tool(&server, &name, args)
+}
+
 pub fn run() {
     let app = tauri::Builder::default()
         .manage(WorkspaceRoot(Mutex::new(None)))
@@ -425,6 +500,11 @@ pub fn run() {
             ai_model_get_context,
             ai_count_tokens,
             ai_context_read_file,
+            ai_mcp_start,
+            ai_mcp_stop,
+            ai_mcp_list_tools,
+            ai_mcp_tool_respond,
+            ai_mcp_call_tool,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tencode");
@@ -437,6 +517,10 @@ pub fn run() {
             // Stop watcher on exit
             if let Some(w) = app_handle.try_state::<WatchState>() {
                 stop_watcher(&w);
+            }
+            // Stop MCP servers on exit
+            if let Ok(mut manager) = MCP_MANAGER.lock() {
+                manager.stop_all();
             }
         }
     });

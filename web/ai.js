@@ -26,6 +26,10 @@
     contextWindow: 8192,
     renderedChars: 0,
     lastAck: 0,
+    // MCP state
+    mcpTools: [],
+    mcpPendingApproval: null,
+    mcpStarted: false,
   };
 
   // Event unsubs
@@ -534,6 +538,11 @@
       app.classList.remove('ai-collapsed');
       app.classList.add('ai-open');
       if (panel) panel.hidden = false;
+      
+      // Start MCP servers when panel opens for the first time
+      if (!state.mcpStarted) {
+        startMCPServers();
+      }
     }
   }
 
@@ -606,6 +615,139 @@
     unsubs.push(listen('ai://chunk', ev => handleChunk(ev.payload)));
     unsubs.push(listen('ai://done', ev => handleDone(ev.payload)));
     unsubs.push(listen('ai://error', ev => handleError(ev.payload)));
+    unsubs.push(listen('ai://tool', ev => handleToolRequest(ev.payload)));
+    unsubs.push(listen('ai://mcp-failed', ev => handleMCPFailed(ev.payload)));
+  }
+
+  // ==================== MCP ====================
+  async function startMCPServers() {
+    if (!TAURI || state.mcpStarted) return;
+    try {
+      await invoke('ai_mcp_start');
+      state.mcpStarted = true;
+      await listMCPTools();
+    } catch (e) {
+      console.error('Failed to start MCP servers:', e);
+    }
+  }
+
+  async function stopMCPServers() {
+    if (!TAURI) return;
+    try {
+      await invoke('ai_mcp_stop');
+      state.mcpStarted = false;
+      state.mcpTools = [];
+    } catch (e) {
+      console.error('Failed to stop MCP servers:', e);
+    }
+  }
+
+  async function listMCPTools() {
+    if (!TAURI) return;
+    try {
+      state.mcpTools = await invoke('ai_mcp_list_tools');
+      return state.mcpTools;
+    } catch (e) {
+      console.error('Failed to list MCP tools:', e);
+      return [];
+    }
+  }
+
+  function handleToolRequest(payload) {
+    // { id, server, name, args }
+    state.mcpPendingApproval = payload;
+    renderToolApprovalModal();
+  }
+
+  function handleMCPFailed(payload) {
+    // { server, error }
+    console.error('MCP server failed:', payload);
+    showError(`MCP server '${payload.server}' failed: ${payload.error}`);
+  }
+
+  function renderToolApprovalModal() {
+    const modal = document.getElementById('ai-tool-modal');
+    if (!modal || !state.mcpPendingApproval) return;
+
+    const { id, server, name, args } = state.mcpPendingApproval;
+    
+    // Update modal content
+    const serverEl = modal.querySelector('.ai-tool-server');
+    const nameEl = modal.querySelector('.ai-tool-name');
+    const argsEl = modal.querySelector('.ai-tool-args');
+    
+    if (serverEl) serverEl.textContent = server;
+    if (nameEl) nameEl.textContent = name;
+    if (argsEl) argsEl.textContent = typeof args === 'object' ? JSON.stringify(args, null, 2) : String(args);
+    
+    // Store request id on modal for buttons to access
+    modal.dataset.requestId = id;
+    
+    // Show modal
+    modal.hidden = false;
+    
+    // Focus deny button (safer default)
+    const denyBtn = modal.querySelector('.ai-tool-deny');
+    if (denyBtn) denyBtn.focus();
+  }
+
+  function hideToolApprovalModal() {
+    const modal = document.getElementById('ai-tool-modal');
+    if (modal) {
+      modal.hidden = true;
+      delete modal.dataset.requestId;
+    }
+    state.mcpPendingApproval = null;
+  }
+
+  async function approveTool() {
+    const modal = document.getElementById('ai-tool-modal');
+    if (!modal || !modal.dataset.requestId) return;
+    
+    const requestId = modal.dataset.requestId;
+    hideToolApprovalModal();
+    
+    try {
+      await invoke('ai_mcp_tool_respond', { requestId, approved: true });
+    } catch (e) {
+      console.error('Failed to approve tool:', e);
+    }
+  }
+
+  async function denyTool() {
+    const modal = document.getElementById('ai-tool-modal');
+    if (!modal || !modal.dataset.requestId) return;
+    
+    const requestId = modal.dataset.requestId;
+    hideToolApprovalModal();
+    
+    try {
+      await invoke('ai_mcp_tool_respond', { requestId, approved: false });
+    } catch (e) {
+      console.error('Failed to deny tool:', e);
+    }
+  }
+
+  function wireToolApprovalModal() {
+    const modal = document.getElementById('ai-tool-modal');
+    if (!modal) return;
+    
+    const approveBtn = modal.querySelector('.ai-tool-approve');
+    const denyBtn = modal.querySelector('.ai-tool-deny');
+    
+    if (approveBtn) {
+      approveBtn.addEventListener('click', approveTool);
+    }
+    if (denyBtn) {
+      denyBtn.addEventListener('click', denyTool);
+    }
+    
+    // Escape key = deny
+    modal.addEventListener('keydown', e => {
+      if (e.key === 'Escape') {
+        denyTool();
+      }
+    });
   }
 
   // ==================== Init ====================
@@ -625,6 +767,7 @@
 
     wireEvents();
     wireTauriEvents();
+    wireToolApprovalModal();
     renderSessionSelector();
     renderMessages();
     renderContext();
@@ -636,6 +779,9 @@
     } else if (!state.activeSession) {
       await createSession();
     }
+
+    // Start MCP servers when AI panel opens for the first time
+    // (called from toggle() when panel becomes visible)
   }
 
   // ==================== Public API ====================
@@ -660,6 +806,12 @@
     updateTokenCount,
     checkAndCompact,
     getState: () => state,
+    // MCP functions
+    startMCPServers,
+    stopMCPServers,
+    listMCPTools,
+    approveTool,
+    denyTool,
   };
 
 })(window);

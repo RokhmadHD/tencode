@@ -618,6 +618,34 @@
       </aside>
     </div>
 
+    <!-- ============ AI tool approval modal ============ -->
+    <div class="ai-tool-modal" id="ai-tool-modal" role="dialog" aria-label="Tool approval" hidden>
+      <div class="ai-tool-content">
+        <div class="ai-tool-header">
+          <svg class="icon"><use href="#i-warning"/></svg>
+          <span>Tool Approval Required</span>
+        </div>
+        <div class="ai-tool-body">
+          <div class="ai-tool-row">
+            <span class="ai-tool-label">Server:</span>
+            <span class="ai-tool-server"></span>
+          </div>
+          <div class="ai-tool-row">
+            <span class="ai-tool-label">Tool:</span>
+            <span class="ai-tool-name"></span>
+          </div>
+          <div class="ai-tool-row">
+            <span class="ai-tool-label">Arguments:</span>
+            <pre class="ai-tool-args"></pre>
+          </div>
+        </div>
+        <div class="ai-tool-footer">
+          <button class="btn btn-ghost ai-tool-deny" type="button">Deny</button>
+          <button class="btn btn-accent ai-tool-approve" type="button">Approve</button>
+        </div>
+      </div>
+    </div>
+
     <!-- ============ status bar (22px) ============ -->
     <footer class="statusbar">
       <div class="sb-left">
@@ -645,6 +673,38 @@
   <div id="ctx-menu" role="menu" aria-label="File actions" hidden></div>
   <div id="gear-menu" role="menu" aria-label="Settings menu" hidden></div>
   <div class="scrim" id="scrim" hidden></div>
+  
+  <!-- ============ AI tool approval modal ============ -->
+  <div class="ai-tool-modal" id="ai-tool-modal" role="dialog" aria-label="Tool approval" aria-modal="true" hidden>
+    <div class="ai-tool-content">
+      <div class="ai-tool-header">
+        <svg class="icon"><use href="#i-zap"/></svg>
+        <span>Tool Approval Request</span>
+      </div>
+      <div class="ai-tool-body">
+        <p class="ai-tool-desc">Allow AI to run this tool?</p>
+        <div class="ai-tool-info">
+          <div class="ai-tool-row">
+            <span class="ai-tool-label">Server:</span>
+            <span class="ai-tool-value ai-tool-server"></span>
+          </div>
+          <div class="ai-tool-row">
+            <span class="ai-tool-label">Tool:</span>
+            <span class="ai-tool-value ai-tool-name"></span>
+          </div>
+          <div class="ai-tool-row ai-tool-args-row">
+            <span class="ai-tool-label">Arguments:</span>
+            <pre class="ai-tool-args"></pre>
+          </div>
+        </div>
+      </div>
+      <div class="ai-tool-footer">
+        <button class="btn btn-ghost ai-tool-deny" type="button">Deny</button>
+        <button class="btn btn-accent ai-tool-approve" type="button">Approve</button>
+      </div>
+    </div>
+  </div>
+  
   <div class="palette" id="palette" role="dialog" aria-label="Command palette" hidden>
     <div class="pal-input-row">
       <svg class="icon" id="pal-mode-icon"><use href="#i-command"/></svg>
