@@ -669,7 +669,7 @@
     const modal = document.getElementById('ai-tool-modal');
     if (!modal || !state.mcpPendingApproval) return;
 
-    const { id, server, name, args } = state.mcpPendingApproval;
+    const { id, requestId, server, name, args } = state.mcpPendingApproval;
     
     // Update modal content
     const serverEl = modal.querySelector('.ai-tool-server');
@@ -680,8 +680,10 @@
     if (nameEl) nameEl.textContent = name;
     if (argsEl) argsEl.textContent = typeof args === 'object' ? JSON.stringify(args, null, 2) : String(args);
     
-    // Store request id on modal for buttons to access
-    modal.dataset.requestId = id;
+    // Store request id on modal for buttons to access (use requestId, not id)
+    // requestId = chat stream ID (used as key in pending_approvals)
+    // id = tool call ID (unique per tool call)
+    modal.dataset.requestId = requestId;
     
     // Show modal
     modal.hidden = false;

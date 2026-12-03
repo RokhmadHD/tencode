@@ -1,0 +1,37 @@
+# AI MCP permissions
+
+[[permission]]
+identifier = "default"
+description = "Default permissions for AI MCP commands"
+commands.allow = [
+  "ai_mcp_start",
+  "ai_mcp_stop",
+  "ai_mcp_list_tools",
+  "ai_mcp_tool_respond",
+  "ai_mcp_call_tool",
+]
+
+[[permission]]
+identifier = "allow-mcp-start"
+description = "Enable ai_mcp_start command"
+commands.allow = ["ai_mcp_start"]
+
+[[permission]]
+identifier = "allow-mcp-stop"
+description = "Enable ai_mcp_stop command"
+commands.allow = ["ai_mcp_stop"]
+
+[[permission]]
+identifier = "allow-mcp-list-tools"
+description = "Enable ai_mcp_list_tools command"
+commands.allow = ["ai_mcp_list_tools"]
+
+[[permission]]
+identifier = "allow-mcp-tool-respond"
+description = "Enable ai_mcp_tool_respond command"
+commands.allow = ["ai_mcp_tool_respond"]
+
+[[permission]]
+identifier = "allow-mcp-call-tool"
+description = "Enable ai_mcp_call_tool command"
+commands.allow = ["ai_mcp_call_tool"]
