@@ -1666,6 +1666,51 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
 
   function deleteSel() { if (selText()) insertText(''); }
 
+  /* ---- selection / edit surface for app commands (AI sidebar actions) ---- */
+
+  // 0-based selection snapshot; text is exactly what a copy would put on the clipboard
+  function selectionInfo() {
+    if (!active || !st) return null;
+    const [x0, y0, x1, y1] = ord();
+    return {
+      id: active.id, path: active.path, name: active.name,
+      startLine: y0, startCol: x0, endLine: y1, endCol: x1,
+      text: selText(), empty: x0 === x1 && y0 === y1,
+    };
+  }
+
+  // replace the selection with a captured one (no edit); returns false when the buffer is read-only
+  function setSelectionRange(ay, ax, hy, hx) {
+    if (!active || !st || active.readOnly) return false;
+    const last = active.lines.length - 1;
+    ay = Math.min(Math.max(0, ay | 0), last); hy = Math.min(Math.max(0, hy | 0), last);
+    ax = Math.min(Math.max(0, ax | 0), active.lines[ay].length);
+    hx = Math.min(Math.max(0, hx | 0), active.lines[hy].length);
+    st.cursors = [{ ax, ay, hx, hy }];
+    st.sel = st.cursors[0];
+    st.columnMode = null;
+    st.goalCol = null;
+    schedule(DECOR_ALL | FL.REVEAL);
+    if (M.visible) flushNow();
+    return true;
+  }
+
+  function replaceSelectionText(text) {
+    if (!active || !st || active.readOnly) return false;
+    pushUndo();
+    insertText(String(text));
+    focus();
+    return true;
+  }
+
+  function insertAtCursorText(text) {
+    if (!active || !st || active.readOnly) return false;
+    pushUndo();
+    insertText(String(text));
+    focus();
+    return true;
+  }
+
   function typeChar(ch) {
     const buf = active;
     // Multi-cursor: skip auto-pair, just insert char at all cursors
@@ -3178,6 +3223,8 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     get visible() { return M.visible; },
     show, clear, focus, relayout, restoreScroll, snapScroll, applyScroll, run: runLineCmd, reveal, scrollToLine, refresh, paintStatus,
     docChanged, lexChanged, flushPending, destroy,
+    selection: selectionInfo, setSelectionRange,
+    replaceSelection: replaceSelectionText, insertAtCursor: insertAtCursorText,
     gutChanged() { schedule(FL.GUT); },
     nodeCount: () => nodes.length,
     winRange: () => ({ a: first, b: first + nodes.length }),
@@ -3564,6 +3611,32 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     shownIn(viewId) { return views.get(viewId)?.buf?.id ?? null; },
     reveal(line, col) { activeView?.reveal(line, col); },
     run(name) { activeView?.run(name); },
+    // selection of the focused view: { id, path, name, startLine, startCol, endLine, endCol, text, empty }
+    getSelection() { return activeView ? activeView.selection() : null; },
+    getCurrentFile() { return activeView?.buf?.path ?? null; },
+    getContent() { const b = activeView?.buf; return b ? b.lines.join('\n') : null; },
+    insertAtCursor(text) { return activeView ? activeView.insertAtCursor(text) : false; },
+    replaceSelection(text) { return activeView ? activeView.replaceSelection(text) : false; },
+    // apply a captured selection edit (AI "apply"); picks a view showing that buffer, switching groups if needed
+    applySelection(sel, text) {
+      if (!sel || !text) return { ok: false, reason: 'empty' };
+      const buf = buffers.get(sel.id);
+      if (!buf) return { ok: false, reason: 'closed' };
+      if (buf.readOnly) return { ok: false, reason: 'readonly' };
+      // the buffer may have changed while the AI replied — refuse rather than overwrite the wrong lines
+      const last = Math.max(0, buf.lines.length - 1);
+      const a = Math.min(sel.startLine, last), b = Math.min(sel.endLine, last);
+      const cur = a === b
+        ? (buf.lines[a] || '').slice(sel.startCol, sel.endCol)
+        : [(buf.lines[a] || '').slice(sel.startCol), ...buf.lines.slice(a + 1, b), (buf.lines[b] || '').slice(0, sel.endCol)].join('\n');
+      if (cur !== sel.text) return { ok: false, reason: 'changed' };
+      const shown = viewsShowing(buf);
+      const v = shown.find((x) => x === activeView) || shown.find((x) => x.visible) || shown[0];
+      if (!v) return { ok: false, reason: 'closed' };
+      if (activeView !== v) setActiveView(v.id);
+      if (!v.setSelectionRange(sel.startLine, sel.startCol, sel.endLine, sel.endCol)) return { ok: false, reason: 'readonly' };
+      return v.replaceSelection(text) ? { ok: true } : { ok: false, reason: 'readonly' };
+    },
     // { auto, snippets }: autocomplete switches (app.js owns persistence); any open popup closes
     setCompleteOptions(o) {
       if (o && typeof o.auto === 'boolean') AC.opts.auto = o.auto;

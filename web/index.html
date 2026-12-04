@@ -601,7 +601,15 @@
             <option value="">New session</option>
           </select>
           <button class="ai-new" id="ai-new" aria-label="New session" title="New session"><svg class="icon"><use href="#i-plus"/></svg></button>
+          <button class="ai-new" id="ai-find-btn" aria-label="Search chat history" aria-expanded="false" title="Search chat history"><svg class="icon"><use href="#i-search"/></svg></button>
         </header>
+        <div class="ai-find" id="ai-find" hidden>
+          <input class="ai-find-input" id="ai-search" type="search" placeholder="Search conversation…" aria-label="Search conversation">
+          <span class="ai-find-count" id="ai-search-count" aria-live="polite"></span>
+          <button class="ai-find-btn" id="ai-search-prev" aria-label="Previous match" title="Previous match">↑</button>
+          <button class="ai-find-btn" id="ai-search-next" aria-label="Next match" title="Next match">↓</button>
+          <button class="ai-find-btn" id="ai-search-close" aria-label="Close search"><svg class="icon"><use href="#i-x"/></svg></button>
+        </div>
         <div class="ai-context" id="ai-context" role="list" aria-label="Context files"></div>
         <div class="ai-messages" id="ai-messages" role="log" aria-live="polite">
           <div class="ai-empty" id="ai-empty">
@@ -611,7 +619,10 @@
           </div>
         </div>
         <div class="ai-composer">
-          <div class="ai-token-count" id="ai-tokens">0 / 8192</div>
+          <div class="ai-token-row">
+            <button class="ai-compact-btn" id="ai-compact" type="button" title="Summarize older messages to free context" hidden>Compact</button>
+            <div class="ai-token-count" id="ai-tokens">0 / 8192</div>
+          </div>
           <textarea class="ai-input" id="ai-input" placeholder="Ask AI…" rows="2" aria-label="Message"></textarea>
           <button class="ai-send" id="ai-send" aria-label="Send" title="Send (Enter)"><svg class="icon"><use href="#i-ai"/></svg></button>
         </div>
@@ -643,6 +654,22 @@
           <button class="btn btn-ghost ai-tool-deny" type="button">Deny</button>
           <button class="btn btn-accent ai-tool-approve" type="button">Approve</button>
         </div>
+      </div>
+    </div>
+
+    <!-- ============ AI refactor diff preview ============ -->
+    <div class="ai-diff-modal" id="ai-diff-modal" role="dialog" aria-modal="true" aria-label="Review AI changes" hidden>
+      <div class="ai-diff-content">
+        <header class="ai-diff-head">
+          <svg class="icon"><use href="#i-file"/></svg>
+          <span class="ai-diff-title" id="ai-diff-title">Review changes</span>
+          <button class="ai-diff-close" id="ai-diff-close" type="button" aria-label="Close"><svg class="icon"><use href="#i-x"/></svg></button>
+        </header>
+        <div class="ai-diff-body" id="ai-diff-body"></div>
+        <footer class="ai-diff-foot">
+          <button class="btn btn-ghost" id="ai-diff-cancel" type="button">Cancel</button>
+          <button class="btn btn-accent" id="ai-diff-apply" type="button">Apply to selection</button>
+        </footer>
       </div>
     </div>
 

@@ -79,6 +79,7 @@ const KB = {
     navBack: 'Alt ←', navForward: 'Alt →',
     suggest: 'Ctrl Space',
     prevTab: 'Ctrl Tab', nextTab: 'Ctrl ⇧ Tab',
+    aiToggle: 'Ctrl ⇧ A', aiExplain: 'Ctrl ⇧ E', aiRefactor: 'Ctrl ⇧ R', aiFix: 'Ctrl ⇧ F',
   },
   mac: {
     palette: '⌘ K', paletteSP: '⌘⇧ P', files: '⌘ P', sidebar: '⌘ B',
@@ -95,6 +96,7 @@ const KB = {
     navBack: '⌥ ←', navForward: '⌥ →',
     suggest: '⌃ Space',
     prevTab: '⌃ Tab', nextTab: '⌃⇧ Tab',
+    aiToggle: '⌘⇧ A', aiExplain: '⌘⇧ E', aiRefactor: '⌘⇧ R', aiFix: '⌘⇧ F',
   },
 };
 
@@ -132,6 +134,10 @@ const SHORTCUT_GROUPS = [
   ]],
   ['Terminal', [
     ['terminal', 'Toggle terminal panel'], ['newTerm', 'New terminal'],
+  ]],
+  ['AI', [
+    ['aiToggle', 'Toggle AI panel'], ['aiExplain', 'Explain selection'],
+    ['aiRefactor', 'Refactor selection'], ['aiFix', 'Fix selection (in AI composer)'],
   ]],
 ];
 
@@ -974,16 +980,18 @@ function closeCtxMenu() {
   menuRows = [];
   menuIdx = -1;
 }
-function openCtxMenu(x, y, isRoot) {
+function openCtxMenu(x, y, isRoot, items, dispatch) {
   ctxMenu.textContent = '';
   menuRows = [];
-  MENU_ITEMS.forEach((m) => {
+  (items || MENU_ITEMS).forEach((m) => {
     if (m.sep) { if (!ctxMenu.lastElementChild?.classList.contains('ctx-sep')) ctxMenu.appendChild(el('<div class="ctx-sep" role="separator"></div>')); return; }
     if (m.item && isRoot) return;   // the root cannot be renamed, duplicated or deleted
-    const row = el(`<div class="ctx-item${m.danger ? ' danger' : ''}" role="menuitem"><span class="ctx-label"></span><span class="ctx-key"></span></div>`);
+    const row = el(`<div class="ctx-item${m.danger ? ' danger' : ''}${m.disabled ? ' disabled' : ''}" role="menuitem"${m.disabled ? ' aria-disabled="true"' : ''}><span class="ctx-label"></span><span class="ctx-key"></span></div>`);
     $('.ctx-label', row).textContent = m.label;
     $('.ctx-key', row).textContent = m.key || '';
     row.dataset.act = m.act;
+    if (dispatch) row.dataset.menu = 'ed';
+    if (m.disabled) row.dataset.disabled = '1';
     ctxMenu.appendChild(row);
     menuRows.push(row);
   });
@@ -999,10 +1007,40 @@ function openCtxMenu(x, y, isRoot) {
   requestAnimationFrame(() => ctxMenu.classList.add('open'));
 }
 function runMenuRow(row) {
-  if (!row) return;
+  if (!row || row.dataset.disabled) return;
   const act = row.dataset.act;
+  const ed = row.dataset.menu === 'ed';
   closeCtxMenu();
-  FILE_ACTIONS[act]?.();
+  (ed ? ED_ACTIONS : FILE_ACTIONS)[act]?.();
+}
+
+// Editor context menu (right-click in any editor group)
+const ED_ACTIONS = {
+  aiExplain: () => aiSelection('explain'),
+  aiRefactor: () => aiSelection('refactor'),
+  aiFix: () => aiSelection('fix'),
+  aiAddSelection: () => {
+    const sel = window.Engine?.getSelection?.();
+    if (!sel || sel.empty) { showNotice('Select some code first'); return; }
+    const base = sel.name || String(sel.path || 'selection').split(/[\\/]/).pop();
+    const lineStart = sel.startLine + 1, lineEnd = sel.endLine + 1;
+    aiOpenPanel();
+    const ai = window.AISidebar;
+    const dup = ai?.getState?.().context.some((c) => c.kind === 'selection' && c.sourceId === sel.id &&
+      c.lineStart === lineStart && c.lineEnd === lineEnd);
+    if (dup) { showNotice('Selection already in AI context'); return; }
+    ai?.addContext({ kind: 'selection', path: `${base}:${lineStart}-${lineEnd}`, sourceId: sel.id, content: sel.text, lineStart, lineEnd });
+  },
+};
+function edMenuItems(hasSel) {
+  const kb = KB[state.platform];
+  return [
+    { act: 'aiExplain', label: 'Explain Selection', key: kb.aiExplain, disabled: !hasSel },
+    { act: 'aiRefactor', label: 'Refactor Selection…', key: kb.aiRefactor, disabled: !hasSel },
+    { act: 'aiFix', label: 'Fix Selection', key: kb.aiFix, disabled: !hasSel },
+    { sep: true },
+    { act: 'aiAddSelection', label: 'Add Selection to AI Context', disabled: !hasSel },
+  ];
 }
 
 if (ctxMenu) {
@@ -1055,6 +1093,14 @@ if (ctxMenu) {
     const node = e.target.closest('.node');
     setSel(node?.dataset.path || null);
     openCtxMenu(e.clientX, e.clientY, selTarget().isRoot);
+  });
+  // right-click inside an editor group: selection actions for the AI sidebar
+  $('#groups')?.addEventListener('contextmenu', (e) => {
+    if (!e.target.closest('.ed-surface')) return;
+    const sel = window.Engine?.getSelection?.();
+    if (!sel) return;              // empty group: leave the native menu alone
+    e.preventDefault();
+    openCtxMenu(e.clientX, e.clientY, false, edMenuItems(!sel.empty), ED_ACTIONS);
   });
 }
 
@@ -1302,6 +1348,12 @@ const COMMANDS = [
   { g: 'View', icon: 'i-minus', t: 'View: Zoom Out', d: 'Scale the whole interface down', k: 'zoomOut', act: 'zoomOut' },
   { g: 'View', icon: 'i-reset', t: 'View: Reset Zoom', d: 'Back to 100%', k: 'zoomReset', act: 'zoomReset' },
   { g: 'View', icon: 'i-gear', t: 'Open Settings', d: 'Theme, editor and files', k: 'settings', act: 'openSettings' },
+  { g: 'AI', icon: 'i-ai', t: 'AI: Toggle Panel', d: 'Show or hide the AI sidebar', k: 'aiToggle', act: 'aiToggle' },
+  { g: 'AI', icon: 'i-ai', t: 'AI: Explain Selection', d: 'Ask for an explanation of the selected code', k: 'aiExplain', act: 'aiExplain' },
+  { g: 'AI', icon: 'i-ai', t: 'AI: Refactor Selection', d: 'Ask for a refactor and review it as a diff', k: 'aiRefactor', act: 'aiRefactor' },
+  { g: 'AI', icon: 'i-ai', t: 'AI: Fix Selection', d: 'Ask for a bug fix in the selected code', k: 'aiFix', act: 'aiFix' },
+  { g: 'AI', icon: 'i-search', t: 'AI: Search Chat History', d: 'Find a phrase in this conversation', act: 'aiSearchHistory' },
+  { g: 'AI', icon: 'i-reset', t: 'AI: Compact Context', d: 'Summarize older messages to free tokens', act: 'aiCompact' },
   { g: 'Preferences', icon: 'i-gear', t: 'Theme: Lumen Dark', d: 'Warm neutral, soft amber accent', act: 'themeDark' },
   { g: 'Preferences', icon: 'i-gear', t: 'Theme: Lumen Light', d: 'Paper-like, soft daylight', act: 'themeLight' },
   { g: 'Preferences', icon: 'i-gear', t: 'Theme: Lumen Midnight', d: 'Cool blue-gray, deep focus', act: 'themeMidnight' },
@@ -1552,8 +1604,25 @@ function runPal(i) {
 
 /* ------------------------------------------------------------- actions */
 
+// AI selection actions: the editor owns the selection, the sidebar owns the request
+function aiSelection(type) {
+  if (!TAURI) { showNotice('The AI sidebar needs the desktop app'); return; }
+  const sel = window.Engine?.getSelection?.();
+  if (!sel || sel.empty) { showNotice('Select some code first'); return; }
+  window.AISidebar?.addAction(type, sel);
+}
+function aiOpenPanel() {
+  if (!window.AISidebar?.isOpen?.()) window.AISidebar?.toggle?.();
+}
+
 const ACTIONS = {
   noop: () => {},
+  aiToggle: () => window.AISidebar?.toggle(),
+  aiExplain: () => aiSelection('explain'),
+  aiRefactor: () => aiSelection('refactor'),
+  aiFix: () => aiSelection('fix'),
+  aiCompact: () => { aiOpenPanel(); window.AISidebar?.compactContext?.(); },
+  aiSearchHistory: () => { aiOpenPanel(); window.AISidebar?.searchToggle?.(true); },
   // New File: tree action in Tauri with a folder open, otherwise the old in-memory buffer
   fileNew: () => (fileReady() ? FILE_ACTIONS.fileNew() : newUntitled()),
   saveAll: () => window.Engine?.saveAll(),
@@ -3390,7 +3459,16 @@ window.addEventListener('keydown', (e) => {
     if (e.shiftKey) ACTIONS.termNew(); else togglePanel();
     return;
   }
-  if (mod && e.shiftKey && key === 'f') { e.preventDefault(); showView('search'); return; }
+  if (mod && e.shiftKey && key === 'a') { e.preventDefault(); window.AISidebar?.toggle(); return; }
+  if (mod && e.shiftKey && key === 'e') { e.preventDefault(); aiSelection('explain'); return; }
+  if (mod && e.shiftKey && key === 'r') { e.preventDefault(); aiSelection('refactor'); return; }
+  // Ctrl+Shift+F is Search unless focus is in the AI composer (then it is "fix selection")
+  if (mod && e.shiftKey && key === 'f') {
+    e.preventDefault();
+    if (window.AISidebar?.isOpen?.() && document.activeElement?.closest?.('.ai-composer')) aiSelection('fix');
+    else showView('search');
+    return;
+  }
   if (mod && e.key === ',') { e.preventDefault(); setScreen('settings'); return; }
   // Ctrl+Tab / Ctrl+Shift+Tab: switch tabs in MRU order (no Alt, editor screen only)
   if (state.screen === 'editor' && mod && !e.altKey && key === 'tab') {

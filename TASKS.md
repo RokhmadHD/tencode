@@ -302,7 +302,7 @@ Bukan dalam 13–20 (kandidat pasca-rilis): LSP (diagnostic/hover/go-def), debug
 
 ## Fase AI Sidebar — AI assistant integration
 
-**Status:** Phase 4 complete. Phases 5-6 pending.
+**Status:** Phases 1-6 complete. Remaining work lives in `v1-release`.
 
 ### Phase 1: Config, Session, UI Shell ✅
 - [x] AI config module (`src-tauri/src/ai_config.rs`) with secure API key storage (0600 permissions)
@@ -339,19 +339,22 @@ Bukan dalam 13–20 (kandidat pasca-rilis): LSP (diagnostic/hover/go-def), debug
 - [x] Stub server for testing (`tools/mcp-stub-server.js`)
 - [x] Permissions: `src-tauri/permissions/ai.toml`
 
-### Phase 5: Editor Integration (pending)
-- [ ] "Explain selection" action in editor context menu
-- [ ] "Refactor selection" action with diff preview
-- [ ] "Fix this" action for diagnostics
-- [ ] Selection → context auto-add
-- [ ] Streaming response insert at cursor
+### Phase 5: Editor Integration ✅
+- [x] "Explain selection" action in editor context menu — `Engine.getSelection()` (0-based snapshot: id/path/name/lines/text), right-click menu `.ed-surface` (`edMenuItems`/`ED_ACTIONS`), palette "AI: Explain Selection", `Ctrl+Shift+E`
+- [x] "Refactor selection" action with diff preview — reply's first fenced block vs the captured selection, rows via `LineDiff.diff` in `#ai-diff-modal` (add/del/ctx), "Apply to selection"; `Engine.applySelection` re-selects by captured coords and refuses when the text changed (`reason: 'changed'`), buffer closed, or read-only
+- [x] "Fix this" action for diagnostics — `Ctrl+Shift+F` when the AI composer is focused (otherwise the shortcut stays Search); palette + context menu entries work from the selection
+- [x] Selection → context auto-add — `AISidebar.addAction(type, sel)` adds a deduped `selection` context chip (`sourceId` + line range) before sending
+- [x] Streaming response insert at cursor — "Insert at cursor" on the last assistant message uses `Engine.insertAtCursor` (first fenced block, else full text); "Copy" copies the whole reply
+- Note: app has no diagnostics provider, so "Fix this" runs on the selection/current buffer rather than a problem list. `Ctrl+Shift+A` toggles the AI panel.
+- Tests: `tools/aitest.js` 14 groups (markdown, compaction, diff rows, labels); `tools/shortcutstest.js` 47 entries.
 
-### Phase 6: Polish (pending)
-- [ ] Auto-compact context when approaching token limit
-- [ ] Markdown rendering in chat bubbles
-- [ ] Code block syntax highlighting
-- [ ] Copy code button
-- [ ] Chat history search
+### Phase 6: Polish ✅
+- [x] Auto-compact context when approaching token limit — `compactContext()` keeps the newest 3 turns and replaces older ones with a deterministic local summary note; runs automatically at ≥65% before a send and ≥80% after a reply, plus a manual **Compact** button and palette "AI: Compact Context". No extra model call (deviation from the design's summarizer request)
+- [x] Markdown rendering in chat bubbles — dependency-free `parseMarkdown`/`parseInline` (headings, lists, quotes, hr, inline code/strong/em, http(s) links only) rendered as DOM; assistant bubbles only, user text stays verbatim
+- [x] Code block syntax highlighting — `Lang.lex` per fenced block with the existing `tk-*` token classes; unknown languages fall back to plain text
+- [x] Copy code button — per-block **Copy** (falls back to `execCommand` when the clipboard API is unavailable) and a per-message Copy
+- [x] Chat history search — `#ai-find` row opened from the panel header button or palette "AI: Search Chat History"; message-level highlight with prev/next, match count, Enter/Shift+Enter and Esc
+- Tests: `node --check web/*.js`, `tools/aitest.js` 14 groups, existing suites (split 39, sync 5, term 8, shortcuts 47, complete 192, lang 42, render 12, linediff 11) all green; `cargo check` clean.
 
 ### Verification
 - Rust tests: 105 pass
