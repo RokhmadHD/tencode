@@ -5,3 +5,4 @@ dist/
 src-tauri/gen/schemas/
 .DS_Store
 .agents/
+.kiro/settings/
