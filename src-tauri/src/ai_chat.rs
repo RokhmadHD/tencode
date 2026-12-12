@@ -216,6 +216,25 @@ struct OllamaShowResponse {
 }
 
 /// Stream chat from Ollama (localhost:11434).
+fn mcp_tools_json() -> Vec<serde_json::Value> {
+    let Ok(mut mgr) = crate::ai_mcp::MCP_MANAGER.lock() else {
+        return Vec::new();
+    };
+    mgr.list_tools()
+        .into_iter()
+        .map(|t| {
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.input_schema,
+                }
+            })
+        })
+        .collect()
+}
+
 pub async fn chat_ollama_stream(
     app: AppHandle,
     url: String,
@@ -228,11 +247,15 @@ pub async fn chat_ollama_stream(
         .build()
         .map_err(|e| e.to_string())?;
 
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "model": model,
         "messages": messages,
         "stream": true,
     });
+    let tools = mcp_tools_json();
+    if !tools.is_empty() {
+        body["tools"] = serde_json::Value::Array(tools);
+    }
 
     let response = client
         .post(format!("{}/api/chat", url))
@@ -499,11 +522,15 @@ pub async fn chat_openai_stream(
         .build()
         .map_err(|e| e.to_string())?;
 
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "model": model,
         "messages": messages,
         "stream": true,
     });
+    let tools = mcp_tools_json();
+    if !tools.is_empty() {
+        body["tools"] = serde_json::Value::Array(tools);
+    }
 
     let response = client
         .post(format!("{}/v1/chat/completions", url))
@@ -688,17 +715,28 @@ pub fn get_openai_context_length(model: &str) -> u32 {
         .unwrap_or(4096)
 }
 
+/// Tool call result with context for follow-up request.
+struct ToolCallResult {
+    tool_call_id: String,
+    tool_name: String,
+    result: Result<serde_json::Value, String>,
+}
+
 /// Handle tool calls by emitting event and waiting for approval.
+/// Returns tool results for follow-up chat request.
 async fn handle_tool_calls(
     app: &AppHandle,
     request_id: &str,
     tool_calls: Vec<crate::ai_mcp::ToolCall>,
-) -> Result<(), String> {
+) -> Result<Vec<ToolCallResult>, String> {
     use crate::ai_mcp::{MCP_MANAGER, ToolApprovalResponse};
     use std::sync::mpsc;
     
+    let mut results = Vec::new();
+    
     for tc in tool_calls {
         let tc_id = tc.id.clone();
+        let tc_name = tc.name.clone();
         
         // Create response channel
         let (tx, rx) = mpsc::channel::<ToolApprovalResponse>();
@@ -718,31 +756,72 @@ async fn handle_tool_calls(
             "args": tc.arguments,
         }));
         
-        // Wait for response (blocking on this thread, but async runtime continues)
-        let response = rx.recv().map_err(|_| "Tool approval channel closed".to_string())?;
+        // Wait for response with timeout (5 minutes)
+        let timeout = Duration::from_secs(300);
+        let response = rx.recv_timeout(timeout);
         
-        if !response.approved {
-            return Err(response.error.unwrap_or_else(|| "Tool call denied".to_string()));
-        }
-        
-        // Tool was executed - emit result as a chunk
-        if let Some(result) = response.result {
-            let _ = app.emit("ai://tool-result", serde_json::json!({
-                "id": request_id,
-                "toolCallId": tc_id,
-                "result": result,
-            }));
-        } else if let Some(error) = response.error {
-            // Tool execution failed
-            let _ = app.emit("ai://tool-result", serde_json::json!({
-                "id": request_id,
-                "toolCallId": tc_id,
-                "error": error,
-            }));
+        match response {
+            Ok(resp) => {
+                if !resp.approved {
+                    let error = resp.error.clone().unwrap_or_else(|| "Tool call denied".to_string());
+                    // Emit denial as tool-result
+                    let _ = app.emit("ai://tool-result", serde_json::json!({
+                        "id": request_id,
+                        "toolCallId": tc_id,
+                        "error": error.clone(),
+                    }));
+                    results.push(ToolCallResult {
+                        tool_call_id: tc_id,
+                        tool_name: tc_name,
+                        result: Err(error),
+                    });
+                } else {
+                    // Tool was executed
+                    if let Some(result) = &resp.result {
+                        let _ = app.emit("ai://tool-result", serde_json::json!({
+                            "id": request_id,
+                            "toolCallId": tc_id,
+                            "result": result,
+                        }));
+                    } else if let Some(error) = &resp.error {
+                        let _ = app.emit("ai://tool-result", serde_json::json!({
+                            "id": request_id,
+                            "toolCallId": tc_id,
+                            "error": error,
+                        }));
+                    }
+                    results.push(ToolCallResult {
+                        tool_call_id: tc_id,
+                        tool_name: tc_name,
+                        result: if let Some(r) = resp.result {
+                            Ok(r)
+                        } else {
+                            Err(resp.error.unwrap_or_else(|| "Tool execution failed".to_string()))
+                        },
+                    });
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Clean up stale pending approval
+                {
+                    let mut manager = MCP_MANAGER.lock().map_err(|e| e.to_string())?;
+                    manager.respond_approval(request_id, false);
+                }
+                let error = "Tool approval timeout (5 minutes)".to_string();
+                let _ = app.emit("ai://tool-result", serde_json::json!({
+                    "id": request_id,
+                    "toolCallId": tc_id,
+                    "error": error.clone(),
+                }));
+                return Err(error);
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("Tool approval channel closed".to_string());
+            }
         }
     }
     
-    Ok(())
+    Ok(results)
 }
 
 /// Build messages with context prefix.

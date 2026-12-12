@@ -70,7 +70,7 @@ pub struct MCPServerConfig {
 /// MCP config file structure.
 #[derive(Debug, Clone, Deserialize)]
 struct MCPConfigFile {
-    #[serde(default)]
+    #[serde(default, rename = "mcpServers", alias = "mcp_servers")]
     mcp_servers: HashMap<String, MCPServerConfig>,
 }
 
@@ -297,7 +297,7 @@ impl MCPServer {
     
     /// List available tools.
     fn list_tools(&mut self) -> Result<Vec<MCPToolInfo>, String> {
-        let result = self.send_request("tools/list", None)?;
+        let result = self.send_request("tools/list", Some(serde_json::json!({})))?;
         
         let mut tools = Vec::new();
         if let Some(obj) = result.as_object() {
@@ -446,12 +446,22 @@ impl MCPManager {
         }
     }
     
-    /// Load config from file.
+    /// Load config from file (`.tencode/mcp.json`, `.kiro/settings/mcp.json`, or global `~/.tencode/mcp.json`).
     fn load_config(root: &Path) -> Result<HashMap<String, MCPServerConfig>, String> {
-        let path = root.join(".kiro/settings/mcp.json");
-        if !path.exists() {
+        let tencode_path = root.join(".tencode/mcp.json");
+        let kiro_path = root.join(".kiro/settings/mcp.json");
+        let global_path = std::env::var("HOME")
+            .ok()
+            .map(|h| Path::new(&h).join(".tencode/mcp.json"));
+        let path = if tencode_path.exists() {
+            tencode_path
+        } else if kiro_path.exists() {
+            kiro_path
+        } else if let Some(gp) = global_path.filter(|p| p.exists()) {
+            gp
+        } else {
             return Ok(HashMap::new());
-        }
+        };
         
         let content = fs::read_to_string(&path)
             .map_err(|e| format!("Failed to read mcp.json: {}", e))?;
@@ -486,7 +496,11 @@ impl MCPManager {
                         match server.initialize() {
                             Ok(()) => {
                                 // List tools
-                                let _ = server.list_tools();
+                                if let Err(e) = server.list_tools() {
+                                    last_error = e;
+                                    server.shutdown();
+                                    continue;
+                                }
                                 self.servers.insert(name.clone(), server);
                                 break;
                             }
@@ -518,11 +532,12 @@ impl MCPManager {
         
         self.started = true;
         
-        // Return first error if any
-        if let Some(e) = errors.into_iter().next() {
-            return Err(e);
+        if !errors.is_empty() {
+            return Err(errors.join("; "));
         }
-        
+        if self.servers.is_empty() {
+            return Err(format!("No MCP servers configured (root={})", root.display()));
+        }
         Ok(())
     }
     

@@ -1160,6 +1160,13 @@ makeResizer($('[data-resize="panel"]'), 'row', (ev) => {
   html.style.setProperty('--h-panel', `${h}px`);
 });
 
+if ($('[data-resize="ai"]')) {
+  makeResizer($('[data-resize="ai"]'), 'col', (ev) => {
+    const w = Math.min(600, Math.max(240, window.innerWidth - ev.clientX));
+    html.style.setProperty('--w-ai', `${w}px`);
+  });
+}
+
 /* ============================================================ palette === */
 
 const scrim = $('#scrim');
@@ -1665,7 +1672,7 @@ const ACTIONS = {
   toggleGutter: () => setGutter(!gutterOn),
   gitCheckout: () => openBranchPicker(),
   gitCreateBranch: () => openBranchPicker(true),
-  openSettings: () => setScreen('settings'),
+  openSettings: (window.openSettings = () => setScreen('settings')),
   themeDark: () => setTheme('dark'),
   themeLight: () => setTheme('light'),
   themeMidnight: () => setTheme('midnight'),
@@ -2826,7 +2833,7 @@ function renderOutline() {
     return;
   }
 
-  const lines = st.docLines(activeId);
+  const lines = st.docText(activeId);
   if (!lines || lines.length === 0) {
     body.appendChild(el('<div class="outline-empty">Empty file</div>'));
     return;

@@ -1390,29 +1390,40 @@ html[data-platform="mac"] .linux-controls { display: none; }
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
-.ai-input {
-  width: 100%;
-  min-height: 52px;
-  max-height: 120px;
-  padding: 8px 10px;
+.ai-input-wrap {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  padding: 6px 6px 6px 10px;
   background: var(--bg-hover);
   border: 1px solid transparent;
   border-radius: var(--r-ctl);
+}
+.ai-input-wrap:focus-within {
+  border-color: var(--accent-dim);
+}
+.ai-input {
+  flex: 1;
+  min-width: 0;
+  min-height: 36px;
+  max-height: 120px;
+  padding: 2px 0;
+  background: transparent;
+  border: none;
   font: 400 13px/1.45 var(--font-ui);
   color: var(--text);
   resize: none;
 }
 .ai-input:focus {
   outline: none;
-  border-color: var(--accent-dim);
 }
 .ai-input::placeholder { color: var(--text-faint); }
 .ai-send {
-  align-self: flex-end;
+  flex: none;
   display: grid;
   place-items: center;
-  width: 32px;
-  height: 32px;
+  width: 28px;
+  height: 28px;
   background: var(--accent-soft);
   border: none;
   border-radius: var(--r-ctl);
@@ -1898,3 +1909,36 @@ html[data-platform="mac"] .linux-controls { display: none; }
 }
 
 
+
+/* ==================== AI Provider Settings ==================== */
+.ai-cfg {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elev);
+  font-size: 12px;
+}
+.ai-cfg[hidden] { display: none; }
+.ai-cfg-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  color: var(--fg-dim);
+}
+.ai-cfg-input {
+  width: 100%;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+}
+.ai-cfg-actions {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+  margin-top: 2px;
+}

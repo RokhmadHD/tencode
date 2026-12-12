@@ -55,7 +55,7 @@
     <symbol id="i-history" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><path d="M12 8v4l2.5 2.5"/></symbol>
     <symbol id="i-panel" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 14h18"/></symbol>
     <symbol id="i-hash" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="9" x2="20" y2="9"/><line x1="4" y1="15" x2="20" y2="15"/><line x1="9" y1="4" x2="6" y2="20"/><line x1="18" y1="4" x2="15" y2="20"/></symbol>
-    <symbol id="i-ai" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a4 4 0 0 1 4 4v2a4 4 0 0 1-8 0V6a4 4 0 0 1 4-4z"/><path d="M6 10a6 6 0 0 0 12 0"/><path d="M12 16v6"/><path d="M8 22h8"/></symbol>
+    <symbol id="i-ai" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/></symbol>
   </svg>
 
   <div class="app" id="app">
@@ -512,6 +512,43 @@
               </div>
             </div>
 
+            <div class="set-group" id="set-ai">
+              <h2>AI Assistant &amp; MCP</h2>
+              <div class="ai-cfg" id="ai-cfg">
+                <label class="ai-cfg-row"><span>Provider</span>
+                  <select class="ai-cfg-input" id="ai-cfg-provider">
+                    <option value="ollama">Ollama (Local)</option>
+                    <option value="openai">OpenAI / Compatible</option>
+                  </select>
+                </label>
+                <div id="ai-cfg-ollama">
+                  <label class="ai-cfg-row"><span>Ollama URL</span><input class="ai-cfg-input" id="ai-cfg-ollama-url" type="text" placeholder="http://localhost:11434"></label>
+                  <label class="ai-cfg-row"><span>Model</span><input class="ai-cfg-input" id="ai-cfg-ollama-model" type="text" list="ai-cfg-models" placeholder="llama3.2"></label>
+                </div>
+                <div id="ai-cfg-openai" hidden>
+                  <label class="ai-cfg-row"><span>Base URL</span><input class="ai-cfg-input" id="ai-cfg-openai-url" type="text" placeholder="https://api.openai.com/v1"></label>
+                  <label class="ai-cfg-row"><span>Model</span><input class="ai-cfg-input" id="ai-cfg-openai-model" type="text" list="ai-cfg-models" placeholder="gpt-4o-mini"></label>
+                  <label class="ai-cfg-row"><span>API Key</span><input class="ai-cfg-input" id="ai-cfg-openai-key" type="password" placeholder="sk-… (blank = keep)"></label>
+                </div>
+                <datalist id="ai-cfg-models"></datalist>
+                <div class="ai-cfg-status" id="ai-cfg-status"></div>
+                <div class="ai-cfg-actions">
+                  <button class="btn btn-ghost" id="ai-cfg-fetch" type="button">Fetch Models</button>
+                  <button class="btn btn-primary" id="ai-cfg-save" type="button">Save</button>
+                </div>
+              </div>
+              <div class="ai-cfg" id="ai-mcp-cfg" style="margin-top:10px">
+                <div class="ai-cfg-row"><span>MCP Servers</span></div>
+                <input class="ai-cfg-input" id="ai-mcp-search" type="search" placeholder="Search MCP…">
+                <div class="ai-cfg-status" id="ai-mcp-status"></div>
+                <div id="ai-mcp-tools" style="font-size:12px;color:var(--fg-dim);display:flex;flex-direction:column;gap:4px"></div>
+                <div class="ai-cfg-actions">
+                  <button class="btn btn-ghost" id="ai-mcp-start" type="button">Reconnect</button>
+                  <button class="btn btn-ghost" id="ai-mcp-stop" type="button">Disconnect</button>
+                </div>
+              </div>
+            </div>
+
             <div class="set-group">
               <h2>Keyboard shortcuts</h2>
               <div class="set-keys" id="set-keys"></div>
@@ -602,6 +639,7 @@
           </select>
           <button class="ai-new" id="ai-new" aria-label="New session" title="New session"><svg class="icon"><use href="#i-plus"/></svg></button>
           <button class="ai-new" id="ai-find-btn" aria-label="Search chat history" aria-expanded="false" title="Search chat history"><svg class="icon"><use href="#i-search"/></svg></button>
+          <button class="ai-new" id="ai-cfg-btn" aria-label="AI Provider Settings" aria-expanded="false" title="AI Provider Settings"><svg class="icon"><use href="#i-gear"/></svg></button>
         </header>
         <div class="ai-find" id="ai-find" hidden>
           <input class="ai-find-input" id="ai-search" type="search" placeholder="Search conversation…" aria-label="Search conversation">
@@ -623,8 +661,10 @@
             <button class="ai-compact-btn" id="ai-compact" type="button" title="Summarize older messages to free context" hidden>Compact</button>
             <div class="ai-token-count" id="ai-tokens">0 / 8192</div>
           </div>
-          <textarea class="ai-input" id="ai-input" placeholder="Ask AI…" rows="2" aria-label="Message"></textarea>
-          <button class="ai-send" id="ai-send" aria-label="Send" title="Send (Enter)"><svg class="icon"><use href="#i-ai"/></svg></button>
+          <div class="ai-input-wrap">
+            <textarea class="ai-input" id="ai-input" placeholder="Ask AI…" rows="2" aria-label="Message"></textarea>
+            <button class="ai-send" id="ai-send" aria-label="Send" title="Send (Enter)"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2L11 13"/><path d="M22 2l-7 20-4-9-9-4 20-7z"/></svg></button>
+          </div>
         </div>
       </aside>
     </div>

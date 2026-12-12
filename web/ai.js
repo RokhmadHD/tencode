@@ -43,7 +43,7 @@
   // ==================== Tauri Helpers ====================
   const TAURI = global.__TAURI__;
   const invoke = TAURI ? TAURI.core.invoke : () => Promise.reject('No Tauri');
-  const listen = TAURI ? TAURI.core.event.listen : () => () => {};
+  const listen = TAURI?.event?.listen || (() => () => {});
 
   // ==================== Config ====================
   async function loadConfig() {
@@ -62,6 +62,12 @@
     try {
       await invoke('ai_config_set', { config });
       state.config = await invoke('ai_config_get');
+      if (state.activeSession && state.config) {
+        state.activeSession.provider = state.config.provider;
+        state.activeSession.model = state.config.provider === 'ollama'
+          ? state.config.ollamaModel
+          : state.config.openaiModel;
+      }
     } catch (e) {
       console.error('Failed to save AI config:', e);
       throw e;
@@ -185,10 +191,14 @@
     state.messages.push(userMsg);
     state.tokenCount += estimateTokens(content);
 
-    // Prepare request
+    // Prepare request (always prefer current saved provider/model config)
+    const activeProv = state.config?.provider || state.activeSession?.provider || 'ollama';
+    const activeModel = state.config
+      ? (activeProv === 'ollama' ? state.config.ollamaModel : state.config.openaiModel)
+      : (state.activeSession?.model || 'llama3.2');
     const request = {
-      provider: state.activeSession?.provider || state.config?.provider || 'ollama',
-      model: state.activeSession?.model || state.config?.ollamaModel || 'llama3.2',
+      provider: activeProv,
+      model: activeModel || 'llama3.2',
       messages: state.messages.slice(), // copy
       context: state.context,
     };
@@ -1057,6 +1067,144 @@
 
   // ==================== Event Wiring ====================
   function wireEvents() {
+    // Provider settings drawer
+    const cfgBtn = document.getElementById('ai-cfg-btn');
+    const cfgBox = document.getElementById('ai-cfg');
+    const cfgProv = document.getElementById('ai-cfg-provider');
+    const cfgOllama = document.getElementById('ai-cfg-ollama');
+    const cfgOpenai = document.getElementById('ai-cfg-openai');
+    const syncProvFields = () => {
+      const isOpenai = cfgProv?.value === 'openai';
+      if (cfgOllama) cfgOllama.hidden = isOpenai;
+      if (cfgOpenai) cfgOpenai.hidden = !isOpenai;
+    };
+    const getCfgPayload = () => {
+      const key = document.getElementById('ai-cfg-openai-key')?.value.trim();
+      const payload = {
+        provider: cfgProv?.value || 'ollama',
+        ollamaUrl: document.getElementById('ai-cfg-ollama-url')?.value.trim() || 'http://localhost:11434',
+        ollamaModel: document.getElementById('ai-cfg-ollama-model')?.value.trim() || 'llama3.2',
+        openaiUrl: document.getElementById('ai-cfg-openai-url')?.value.trim() || 'https://api.openai.com/v1',
+        openaiModel: document.getElementById('ai-cfg-openai-model')?.value.trim() || 'gpt-4o-mini',
+      };
+      if (key) payload.openaiKey = key;
+      return payload;
+    };
+    const fetchModelsList = async () => {
+      const dl = document.getElementById('ai-cfg-models');
+      const status = document.getElementById('ai-cfg-status');
+      if (!dl || !TAURI) return;
+      if (status) status.textContent = 'Fetching models…';
+      try {
+        await saveConfig(getCfgPayload());
+        const models = await invoke('ai_models_list');
+        dl.innerHTML = '';
+        (models || []).forEach((m) => {
+          const opt = document.createElement('option');
+          opt.value = m.id || m.name || '';
+          if (opt.value) dl.appendChild(opt);
+        });
+        const targetId = cfgProv?.value === 'openai' ? 'ai-cfg-openai-model' : 'ai-cfg-ollama-model';
+        const inp = document.getElementById(targetId);
+        if (inp && !inp.value.trim() && models?.[0]) {
+          inp.value = models[0].id || models[0].name || '';
+        }
+        if (status) status.textContent = models?.length ? `Loaded ${models.length} models` : 'No models found';
+      } catch (err) {
+        if (status) status.textContent = `Error: ${err}`;
+      }
+    };
+    const populateCfgForm = async () => {
+      const c = state.config || await loadConfig();
+      if (c && cfgProv) {
+        cfgProv.value = c.provider || 'ollama';
+        document.getElementById('ai-cfg-ollama-url').value = c.ollamaUrl || '';
+        document.getElementById('ai-cfg-ollama-model').value = c.ollamaModel || '';
+        document.getElementById('ai-cfg-openai-url').value = c.openaiUrl || '';
+        document.getElementById('ai-cfg-openai-model').value = c.openaiModel || '';
+        document.getElementById('ai-cfg-openai-key').value = '';
+        syncProvFields();
+      }
+    };
+    populateCfgForm();
+    document.getElementById('ai-cfg-fetch')?.addEventListener('click', fetchModelsList);
+    cfgProv?.addEventListener('change', syncProvFields);
+    cfgBtn?.addEventListener('click', async () => {
+      window.openSettings?.();
+      await populateCfgForm();
+      document.getElementById('set-ai')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+    document.getElementById('ai-cfg-save')?.addEventListener('click', async () => {
+      const status = document.getElementById('ai-cfg-status');
+      try {
+        await saveConfig(getCfgPayload());
+        if (status) status.textContent = 'Saved ✓';
+      } catch (err) {
+        if (status) status.textContent = `Error: ${err}`;
+      }
+    });
+
+    const refreshMcpTools = async () => {
+      const box = document.getElementById('ai-mcp-tools');
+      const st = document.getElementById('ai-mcp-status');
+      const q = (document.getElementById('ai-mcp-search')?.value || '').trim().toLowerCase();
+      if (!box || !TAURI) return;
+      try {
+        const tools = await invoke('ai_mcp_list_tools');
+        const byServer = {};
+        (tools || []).forEach((t) => {
+          const s = t.server || 'mcp';
+          if (!byServer[s]) byServer[s] = [];
+          byServer[s].push(t);
+        });
+        const servers = Object.keys(byServer).filter((s) =>
+          !q || s.toLowerCase().includes(q) || byServer[s].some((t) => t.name.toLowerCase().includes(q))
+        );
+        if (!servers.length) {
+          box.textContent = tools?.length ? 'No matching MCP.' : 'Disconnected';
+        } else {
+          box.innerHTML = servers.map((s) =>
+            `<div><strong>${escapeHtml(s)}</strong> <span style="color:var(--accent)">Connected ✓</span> (${byServer[s].length} tools)</div>`
+          ).join('');
+        }
+        if (st) st.textContent = `${tools?.length || 0} tools active`;
+      } catch (err) {
+        if (st) st.textContent = `Error: ${err}`;
+      }
+    };
+    document.getElementById('ai-mcp-search')?.addEventListener('input', refreshMcpTools);
+    // Auto-connect MCP on load
+    if (TAURI) {
+      invoke('ai_mcp_start').then(() => {
+        state.mcpStarted = true;
+        refreshMcpTools();
+      }).catch(() => refreshMcpTools());
+    }
+    document.getElementById('ai-mcp-start')?.addEventListener('click', async () => {
+      const st = document.getElementById('ai-mcp-status');
+      if (st) st.textContent = 'Starting MCP…';
+      try {
+        await invoke('ai_mcp_start');
+        state.mcpStarted = true;
+        await refreshMcpTools();
+      } catch (err) {
+        if (st) st.textContent = `Error: ${err}`;
+      }
+    });
+    document.getElementById('ai-mcp-stop')?.addEventListener('click', async () => {
+      const st = document.getElementById('ai-mcp-status');
+      try {
+        await invoke('ai_mcp_stop');
+        state.mcpStarted = false;
+        if (st) st.textContent = 'MCP stopped';
+        const box = document.getElementById('ai-mcp-tools');
+        if (box) box.textContent = '';
+      } catch (err) {
+        if (st) st.textContent = `Error: ${err}`;
+      }
+    });
+    document.getElementById('ai-mcp-refresh')?.addEventListener('click', refreshMcpTools);
+
     // Send button
     const sendBtn = document.getElementById('ai-send');
     if (sendBtn) {
