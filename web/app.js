@@ -233,6 +233,7 @@ function setScreen(s) {
     state.sidebarOpen = true;
     requestAnimationFrame(() => window.Engine?.focus());
   }
+  if (s === 'welcome' && TAURI) loadRecentWorkspaces();
   apply();
 }
 
@@ -608,6 +609,10 @@ async function openFolder() {
   let root;
   try { root = await invoke('open_folder'); } catch { return; }
   if (!root) return;                             // dialog cancelled
+  await mountWorkspace(root);
+}
+
+async function mountWorkspace(root) {
   // Stop old watcher before switching root
   await stopWatcher();
   wsRoot = root;                                 // canonical path; the backend already mounted it
@@ -632,6 +637,41 @@ async function openFolder() {
   await startWatcher();
   setScreen('editor');
   scheduleSessionSave();
+  // Add to recent workspaces
+  invoke('recent_add', { path: root }).catch(() => {});
+}
+
+// Load and render recent workspaces in welcome screen
+async function loadRecentWorkspaces() {
+  if (!TAURI) return;
+  try {
+    const recent = await invoke('recent_get');
+    const container = $('#w-recent');
+    if (!container) return;
+    if (!recent.length) {
+      container.innerHTML = '<div class="w-cap">Recent</div><p class="w-empty">No recent projects</p>';
+      return;
+    }
+    container.innerHTML = '<div class="w-cap">Recent</div>' + recent.map((p) => {
+      const name = p.split('/').pop() || p;
+      return `<button class="w-recent-row" data-act="open-recent" data-path="${p}"><span class="wr-name">${esc(name)}</span><span class="wr-path">${esc(p)}</span></button>`;
+    }).join('');
+    // Bind click handlers
+    $$('#w-recent .w-recent-row').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const path = btn.dataset.path;
+        if (!path) return;
+        try {
+          const root = await invoke('set_root', { path });
+          await mountWorkspace(root);
+        } catch (e) {
+          showNotice('Failed to open project: ' + e);
+        }
+      });
+    });
+  } catch (e) {
+    console.warn('Failed to load recent workspaces:', e);
+  }
 }
 
 /* ===================================================== tauri: file ops === */
@@ -3351,6 +3391,8 @@ async function bootTauri() {
       });
     } catch (err) { console.warn('terminal init failed', err); }
   }
+  // Load recent workspaces for welcome screen
+  await loadRecentWorkspaces();
   if (!wsRoot) { setScreen('welcome'); return; }
   const stored = wsRoot;
   let entries;
@@ -3376,6 +3418,8 @@ async function bootTauri() {
   initWatcherHooks();
   await startWatcher();
   setScreen('editor');
+  // Add to recent workspaces
+  invoke('recent_add', { path: wsRoot }).catch(() => {});
   // Load extensions after workspace is ready
   if (window.ExtensionSystem?.loadAll) {
     await window.ExtensionSystem.loadAll();
@@ -3745,7 +3789,7 @@ $$('.rail-btn').forEach((b) => b.addEventListener('click', (e) => {
 
 /* ================================================== misc wiring ======= */
 
-$$('.w-recent-row, [data-act="open-folder"]').forEach((b) =>
+$$('[data-act="open-folder"]').forEach((b) =>
   b.addEventListener('click', () => openFolder()));
 $('[data-act="clone"]')?.addEventListener('click', () => {});
 $$('[data-act="branch-pick"]').forEach((b) => b.addEventListener('click', () => openBranchPicker()));

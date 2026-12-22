@@ -456,6 +456,8 @@ pub fn run() {
             load_session,
             save_session,
             set_root,
+            recent_get,
+            recent_add,
             create_entry,
             rename_entry,
             delete_entry,
@@ -577,6 +579,43 @@ fn open_folder(state: State<'_, WorkspaceRoot>) -> Result<Option<String>, String
 #[tauri::command]
 fn set_root(state: State<'_, WorkspaceRoot>, path: String) -> Result<String, String> {
     mount_root(&state, Path::new(&path))
+}
+
+/// Get recent workspaces from app config dir.
+#[tauri::command]
+async fn recent_get(app: tauri::AppHandle) -> Result<Vec<String>, String> {
+    let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let path = config_dir.join("recent.json");
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let recent: Vec<String> = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    Ok(recent)
+}
+
+/// Add a workspace to recent list (max 10, most recent first).
+#[tauri::command]
+async fn recent_add(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    fs::create_dir_all(&config_dir).map_err(|e| e.to_string())?;
+    let file_path = config_dir.join("recent.json");
+
+    let mut recent = if file_path.exists() {
+        let raw = fs::read_to_string(&file_path).map_err(|e| e.to_string())?;
+        serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    // Remove if exists, then prepend
+    recent.retain(|p| p != &path);
+    recent.insert(0, path);
+    recent.truncate(10);
+
+    let raw = serde_json::to_string_pretty(&recent).map_err(|e| e.to_string())?;
+    fs::write(&file_path, raw).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Recursive file list for Quick Open — absolute paths, dotfiles and build

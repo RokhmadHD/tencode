@@ -222,6 +222,10 @@ body.dragging[data-drag="tab"] { cursor: grabbing; }
 .app.ai-open .main { grid-template-columns: var(--w-sidebar) 4px minmax(0, 1fr) 4px var(--w-ai, 320px); }
 /* AI panel with sidebar collapsed */
 .app.ai-open.sidebar-collapsed .main { grid-template-columns: 0 0 minmax(0, 1fr) 4px var(--w-ai, 320px); }
+/* AI panel collapsed */
+.app.ai-collapsed .main { grid-template-columns: var(--w-sidebar) 4px minmax(0, 1fr) 4px 0px; }
+.app.ai-collapsed .ai-panel { display: none; }
+.app.ai-collapsed .resizer-ai { display: none; }
 /* AI panel resizer */
 .resizer-ai {
   cursor: col-resize;

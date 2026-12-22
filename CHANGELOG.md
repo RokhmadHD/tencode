@@ -2,6 +2,30 @@
 
 All notable changes to TenCode will be documented in this file.
 
+## [1.1.0] - 2026-12-22
+
+### Added
+
+#### AI Sidebar
+- Right sidebar AI panel with streaming chat (Ollama local + OpenAI-compatible cloud)
+- Selection actions: Explain, Refactor, Fix, Ask about file
+- Markdown rendering in chat messages
+- Chat context compaction and chat history search
+- Provider settings drawer with model listing
+- MCP server lifecycle, tool approval infrastructure and tool calls
+- AI session persistence (save/load/delete per workspace)
+
+#### Welcome Screen
+- Real recent workspaces list persisted in app config (`recent.json`, max 10)
+- Click a recent workspace to reopen it directly
+
+### Fixed
+- AI panel now fully collapses its layout column and hides the panel/resizer after closing
+
+### Technical
+- New Tauri commands: `recent_get`, `recent_add`
+- Bundled binary remains `ten-code` 1.1.0
+
 ## [1.0.0] - 2024-12-01
 
 ### Added
