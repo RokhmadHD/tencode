@@ -57,7 +57,11 @@ body {
 .main {
   grid-area: main;
   display: grid;
-  grid-template-columns: var(--w-sidebar) 4px minmax(0, 1fr) 4px var(--w-ai, 0px);
+  --sb-col: var(--w-sidebar);
+  --sb-res: 4px;
+  --ai-col: 0px;
+  --ai-res: 0px;
+  grid-template-columns: var(--sb-col) var(--sb-res) minmax(0, 1fr) var(--ai-res) var(--ai-col);
   grid-template-rows: minmax(0, 1fr);
   min-width: 0;
   min-height: 0;
@@ -98,9 +102,9 @@ body {
 .app.screen-welcome .panel,
 .app.screen-welcome .sidebar,
 .app.screen-welcome .resizer-v { display: none; }
-.app.screen-welcome .main { grid-template-columns: 0 0 minmax(0, 1fr); }
+.app.screen-welcome .main { --sb-col: 0px; --sb-res: 0px; }
 /* ---------- sidebar collapsed ---------- */
-.app.sidebar-collapsed .main { grid-template-columns: 0 0 minmax(0, 1fr); }
+.app.sidebar-collapsed .main { --sb-col: 0px; --sb-res: 0px; }
 .app.sidebar-collapsed .sidebar,
 .app.sidebar-collapsed .resizer-v { display: none; }
 
@@ -113,7 +117,7 @@ body {
 .app.zen .titlebar,
 .app.zen .rail,
 .app.zen .statusbar { display: none; }
-.app.zen .main { grid-template-columns: 0 0 minmax(0, 1fr); }
+.app.zen .main { --sb-col: 0px; --sb-res: 0px; --ai-col: 0px; --ai-res: 0px; }
 .app.zen .sidebar,
 .app.zen .resizer-v,
 .app.zen .resizer-h,
@@ -219,11 +223,8 @@ body.dragging[data-drag="tab"] { cursor: grabbing; }
   width: var(--w-ai, 320px);
 }
 .app.ai-open .ai-panel { display: flex; }
-.app.ai-open .main { grid-template-columns: var(--w-sidebar) 4px minmax(0, 1fr) 4px var(--w-ai, 320px); }
-/* AI panel with sidebar collapsed */
-.app.ai-open.sidebar-collapsed .main { grid-template-columns: 0 0 minmax(0, 1fr) 4px var(--w-ai, 320px); }
+.app.ai-open .main { --ai-col: var(--w-ai, 320px); --ai-res: 4px; }
 /* AI panel collapsed */
-.app.ai-collapsed .main { grid-template-columns: var(--w-sidebar) 4px minmax(0, 1fr) 4px 0px; }
 .app.ai-collapsed .ai-panel { display: none; }
 .app.ai-collapsed .resizer-ai { display: none; }
 /* AI panel resizer */
