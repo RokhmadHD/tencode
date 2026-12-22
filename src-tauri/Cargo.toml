@@ -1,6 +1,6 @@
 [package]
 name = "tencode"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 
 # Mesin 5.8 GB RAM: batasi pemakaian memori saat build (anti-OOM)

@@ -2,6 +2,11 @@
 
 All notable changes to TenCode will be documented in this file.
 
+## [1.1.1] - 2026-12-22
+
+### Fixed
+- Sidebar (Explorer/Search/Source Control/Outline), AI panel, zen mode, and welcome screen now use independent grid track variables, so collapsing a sidebar no longer leaves its layout width reserved when the AI panel has been opened/closed before.
+
 ## [1.1.0] - 2026-12-22
 
 ### Added
