@@ -508,7 +508,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
       const sel = { ...(src ? src.sel : buf.sel0) };
       s = {
         sel, goalCol: null,
-        cursors: [{ ...sel }],  // multi-cursor array, primary is last
+        cursors: [sel],  // multi-cursor array, primary (last) is aliased by sel
         columnMode: null,       // { anchorX, anchorY, goalX } when in column selection mode
         scrollTop: src ? src.scrollTop : null, scrollLeft: src ? src.scrollLeft : null, noticeOff: false,
         seen: -1,                                       // last Doc seq this view rendered (forces a rebind)
@@ -519,9 +519,10 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     if (s.mapped !== buf.doc.seq) {   // edits made through other views while this one showed another buffer
       const recs = Doc.since(buf, s.mapped);
       if (recs && recs.length) {
-        s.sel = ViewSync.mapSelRecs(s.sel, recs, buf.lines);
-        // Remap all cursors through Doc records
+        // Remap all cursors through Doc records; keep sel aliased to primary
         s.cursors = s.cursors.map(c => ViewSync.mapSelRecs(c, recs, buf.lines));
+        if (!s.cursors.length) s.cursors = [ViewSync.mapSelRecs(s.sel, recs, buf.lines)];
+        s.sel = s.cursors[s.cursors.length - 1];
         s.goalCol = null;
       }
       s.mapped = buf.doc.seq;
@@ -1320,9 +1321,15 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     return [buf.lines[y0].slice(x0), ...mid, buf.lines[y1].slice(0, x1)].join('\n');
   }
 
+  // Keep st.sel strictly aliased to the single primary cursor in st.cursors
+  function setSingleSel(ax, ay, hx, hy) {
+    const c = { ax, ay, hx, hy };
+    st.cursors = [c];
+    st.sel = c;
+  }
+
   function collapse(x, y) {
-    st.sel = { ax: x, ay: y, hx: x, hy: y };
-    st.cursors = [{ ax: x, ay: y, hx: x, hy: y }];
+    setSingleSel(x, y, x, y);
     st.columnMode = null;
     st.goalCol = null;
   }
@@ -1750,7 +1757,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
       const [ox0, oy0, ox1, oy1] = ord();
       const t = selText();
       insertText(ch + t + closer);
-      st.sel = { ax: ox0 + 1, ay: oy0, hx: ox1 + 1, hy: oy1 };
+      setSingleSel(ox0 + 1, oy0, ox1 + 1, oy1);
       clampSel();
       paintAll();
       return;
@@ -1975,10 +1982,10 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     }
     if (y0 === y1) { collapse(Math.max(0, x1 + dHead), y0); }
     else {
-      st.sel = {
-        ax: Math.max(0, x0 + (y0 === 0 ? dHead : 0)), ay: y0,
-        hx: Math.max(0, x1 + (dedent ? -buf.unit : buf.unit)), hy: y1,
-      };
+      setSingleSel(
+        Math.max(0, x0 + (y0 === 0 ? dHead : 0)), y0,
+        Math.max(0, x1 + (dedent ? -buf.unit : buf.unit)), y1,
+      );
     }
     clampSel();
     afterEdit();
@@ -2132,9 +2139,8 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
       } else {
         hy = last; hx = buf.lines[last].length;
       }
-      st.sel = { ax: 0, ay, hx, hy };
+      setSingleSel(0, ay, hx, hy);
     }
-    st.sel = st.cursors[st.cursors.length - 1];
     st.goalCol = null;
     paintAll();
   }
@@ -2255,7 +2261,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
   function selectAll() {
     const buf = active;
     const last = buf.lines.length - 1;
-    st.sel = { ax: 0, ay: 0, hx: buf.lines[last].length, hy: last };
+    setSingleSel(0, 0, buf.lines[last].length, last);
     paintAll();
   }
 
@@ -2272,7 +2278,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
       while (b < line.length && IS_WORD(line[b])) b++;
     }
     if (a === b) return;
-    st.sel = { ax: a, ay: y, hx: b, hy: y };
+    setSingleSel(a, y, b, y);
     paintAll();
   }
 
@@ -2424,7 +2430,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
 
     const p = posFromEvent(e);
     if (clicks >= 3) {
-      st.sel = { ax: 0, ay: p.y, hx: active.lines[p.y].length, hy: p.y };
+      setSingleSel(0, p.y, active.lines[p.y].length, p.y);
     } else if (clicks === 2) {
       selectWordAt(p.x, p.y);
     } else {
@@ -2704,7 +2710,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     schedule(FL.REVEAL | FL.FIND | (out ? FL.CENTER : 0));
   }
   function fSelect(m) {
-    st.sel = { ax: m.x, ay: m.y, hx: m.x + m.len, hy: m.y };
+    setSingleSel(m.x, m.y, m.x + m.len, m.y);
     st.goalCol = null;
     F.anchor = { x: m.x, y: m.y };
     paintAll(false);
@@ -2904,7 +2910,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     else if (SNIP && !(SNIP.view === view && Complete.snipValid(SNIP, buf) && Complete.snipInPrimary(SNIP, y, start, x))) snipEnd();
     AC.recent = [item.label, ...AC.recent.filter((l) => l !== item.label)].slice(0, 50);
     pushUndo();
-    st.sel = { ax: start, ay: y, hx: x, hy: y };
+    setSingleSel(start, y, x, y);
     st.goalCol = null;
     if (!isSnip) { insertText(item.label); return; }
     const ws = buf.lines[y].match(/^[ \t]*/)[0];
@@ -2913,7 +2919,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     SNIP = Complete.snipStart(buf, { x: start, y }, ex, { view, rev: buf.rev });
     if (SNIP) {
       const s = Complete.snipSel(SNIP);
-      st.sel = { ax: s.x, ay: s.y, hx: s.x + s.len, hy: s.y };
+      setSingleSel(s.x, s.y, s.x + s.len, s.y);
     } else {
       const z = ex.stops[ex.stops.length - 1].ranges[0];
       collapse((z.line === 0 ? start : 0) + z.col, y + z.line);
@@ -2925,7 +2931,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     const r = dir > 0 ? Complete.snipNext(SNIP) : Complete.snipPrev(SNIP);
     if (!r) return false;
     active._coal = null;   // typing in the next stop starts a new undo group
-    st.sel = { ax: r.sel.x, ay: r.sel.y, hx: r.sel.x + r.sel.len, hy: r.sel.y };
+    setSingleSel(r.sel.x, r.sel.y, r.sel.x + r.sel.len, r.sel.y);
     st.goalCol = null;
     if (r.done) snipEnd();
     paintAll();
@@ -3500,7 +3506,7 @@ pub fn run(app: &mut App) -> anyhow::Result<()> {
     applySizeGuards(buf);
     if (buf.gut.state === 'ok' || buf.gut.state === 'added') { buf.gut.need = true; gutArm(buf, 0); }   // diff the new text against the current baseline
     const guard = (buf.readOnly ? 2 : 0) | (buf.notice ? 1 : 0);
-    for (const s of buf.vs.values()) { clampSelObj(s.sel, buf.lines); s.goalCol = null; }
+    for (const s of buf.vs.values()) { clampSelObj(s.sel, buf.lines); clampCursors(s, buf.lines); s.goalCol = null; }
     clampSelObj(buf.sel0, buf.lines);
     for (const v of viewsShowing(buf)) {
       v.docChanged();
